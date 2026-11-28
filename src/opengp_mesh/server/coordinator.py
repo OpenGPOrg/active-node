@@ -1,0 +1,491 @@
+"""BOINC-style Central Server hosting CoordinatorService and batch runner."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from concurrent import futures
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import grpc
+
+from ..common.activation_wire import packet_to_proto
+from ..common.config import (
+    ASSIGN_TIMEOUT_SEC,
+    DEFAULT_HEARTBEAT_INTERVAL_SEC,
+    DEFAULT_SERVER_PORT,
+    DEFAULT_WORKER_STALE_TIMEOUT_SEC,
+    FORWARD_TIMEOUT_SEC,
+    GRPC_CHANNEL_OPTIONS,
+    GRPC_SERVER_OPTIONS,
+    INSPECT_TIMEOUT_SEC,
+    RESET_TIMEOUT_SEC,
+    RUN_PROMPT_TIMEOUT_SEC,
+)
+from ..common.gateway import Gateway
+from ..common.layer_planner import LayerPlanner
+from ..common.models import (
+    HardwareInfo,
+    ModelInfo,
+    PromptResult,
+    SamplingParams,
+    StageAssignment,
+    StageTelemetry,
+    WorkerRecord,
+)
+from ..common.native import load_opengp_native
+from ..proto import active_mesh_pb2 as pb2
+from ..proto import active_mesh_pb2_grpc as pb2_grpc
+from .registry import WorkerRegistry
+
+logger = logging.getLogger("CentralServer")
+
+BatchTokenCallback = Callable[[int, int, str], None]
+
+
+class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
+    """gRPC service accepting active worker registrations and heartbeats."""
+
+    def __init__(self, registry: WorkerRegistry, heartbeat_interval_sec: float) -> None:
+        self._registry = registry
+        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+
+    def RegisterWorker(
+        self, request: pb2.RegisterWorkerRequest, context: grpc.ServicerContext
+    ) -> pb2.RegisterWorkerResponse:
+        if not request.worker_id or not request.endpoint:
+            return pb2.RegisterWorkerResponse(
+                ok=False,
+                error="worker_id and endpoint are required",
+            )
+        hw = HardwareInfo.from_proto(request.hardware)
+        self._registry.register(
+            worker_id=request.worker_id,
+            endpoint=request.endpoint,
+            hardware=hw,
+            available_models=list(request.available_models),
+        )
+        logger.info(
+            "Registered worker [%s] at %s (%s, models=%s)",
+            request.worker_id,
+            request.endpoint,
+            hw.device_name,
+            list(request.available_models),
+        )
+        return pb2.RegisterWorkerResponse(
+            ok=True,
+            heartbeat_interval_sec=self._heartbeat_interval_sec,
+        )
+
+    def Heartbeat(
+        self, request: pb2.HeartbeatRequest, context: grpc.ServicerContext
+    ) -> pb2.HeartbeatResponse:
+        ok = self._registry.heartbeat(
+            worker_id=request.worker_id,
+            active_session_id=request.active_session_id,
+            vram_used_bytes=int(request.vram_used_bytes),
+        )
+        return pb2.HeartbeatResponse(
+            ok=ok,
+            error="" if ok else f"Unknown worker '{request.worker_id}'",
+        )
+
+
+class CentralServer:
+    """BOINC-style Central Coordinator supporting --gateway-mode server|worker."""
+
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = DEFAULT_SERVER_PORT,
+        gateway_mode: str = "server",
+        model_path: Optional[str | Path] = None,
+        model_id: Optional[str] = None,
+        heartbeat_interval_sec: float = DEFAULT_HEARTBEAT_INTERVAL_SEC,
+        stale_timeout_sec: float = DEFAULT_WORKER_STALE_TIMEOUT_SEC,
+        lm_head_device: str = "cpu",
+        gpu_device_id: int = -1,
+        n_threads: int = 0,
+        max_workers: int = 16,
+    ) -> None:
+        self.host = host
+        self.port = int(port)
+        self.gateway_mode = gateway_mode.strip().lower()
+        if self.gateway_mode not in ("server", "worker"):
+            raise ValueError(f"Unsupported gateway_mode '{gateway_mode}'; expected 'server' or 'worker'")
+
+        self.heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self.lm_head_device = lm_head_device
+        self.gpu_device_id = int(gpu_device_id)
+        self.n_threads = int(n_threads)
+        self.max_workers = int(max_workers)
+
+        self._model_path: Optional[Path] = None
+        if model_path is not None and str(model_path).strip():
+            resolved = Path(model_path).expanduser().resolve()
+            if self.gateway_mode == "server" and not resolved.is_file():
+                raise FileNotFoundError(f"Server model file not found: {resolved}")
+            if resolved.is_file():
+                self._model_path = resolved
+            self.model_id = (model_id or resolved.name).strip()
+        else:
+            if self.gateway_mode == "server":
+                raise ValueError("--model is required when --gateway-mode server")
+            if not model_id or not model_id.strip():
+                raise ValueError("--model or --model-id is required when --gateway-mode worker")
+            self.model_id = model_id.strip()
+
+        self.registry = WorkerRegistry(stale_timeout_sec=stale_timeout_sec)
+        self._server: Optional[grpc.Server] = None
+        self._is_running = False
+
+        self._stub_lock = threading.Lock()
+        self._channels: Dict[str, grpc.Channel] = {}
+        self._stubs: Dict[str, pb2_grpc.ActiveWorkerServiceStub] = {}
+
+        self.session_id: str = ""
+        self.model_info: Optional[ModelInfo] = None
+        self.assignments: List[StageAssignment] = []
+        self.effective_ctx_size: int = 0
+        self._activation_dtype: str = "f32"
+        self._gateway: Optional[Gateway] = None
+
+    def start(self) -> None:
+        if self._is_running:
+            return
+        self._server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=self.max_workers),
+            options=GRPC_SERVER_OPTIONS,
+        )
+        pb2_grpc.add_CoordinatorServiceServicer_to_server(
+            _CoordinatorServicer(self.registry, self.heartbeat_interval_sec),
+            self._server,
+        )
+        bound_port = self._server.add_insecure_port(f"{self.host}:{self.port}")
+        if bound_port == 0:
+            self._server = None
+            raise RuntimeError(f"Failed to bind CentralServer gRPC port on {self.host}:{self.port}")
+
+        self.port = bound_port
+        self._server.start()
+        self._is_running = True
+        logger.info(
+            "CentralServer listening on %s:%d (gateway_mode=%s, model_id=%s)",
+            self.host,
+            self.port,
+            self.gateway_mode,
+            self.model_id,
+        )
+
+    def _get_worker_stub(self, endpoint: str) -> pb2_grpc.ActiveWorkerServiceStub:
+        with self._stub_lock:
+            stub = self._stubs.get(endpoint)
+            if stub is None:
+                ch = grpc.insecure_channel(endpoint, options=GRPC_CHANNEL_OPTIONS)
+                stub = pb2_grpc.ActiveWorkerServiceStub(ch)
+                self._channels[endpoint] = ch
+                self._stubs[endpoint] = stub
+            return stub
+
+    def _inspect_target_model(self, workers: List[WorkerRecord]) -> ModelInfo:
+        if self.gateway_mode == "server":
+            assert self._model_path is not None
+            native = load_opengp_native()
+            insp = native.inspect_model(str(self._model_path))
+            return ModelInfo.from_native(self.model_id, insp)
+
+        # Zero-model server mode: ask an eligible worker to inspect its local GGUF
+        errors: List[str] = []
+        for w in workers:
+            try:
+                stub = self._get_worker_stub(w.endpoint)
+                resp = stub.InspectModel(
+                    pb2.InspectModelRequest(model_id=self.model_id),
+                    timeout=INSPECT_TIMEOUT_SEC,
+                )
+                if resp.ok:
+                    return ModelInfo.from_inspect_proto(resp)
+                errors.append(f"{w.worker_id}: {resp.error}")
+            except Exception as exc:
+                errors.append(f"{w.worker_id}: {exc}")
+        raise RuntimeError(
+            f"Failed to inspect model '{self.model_id}' via any active worker: {'; '.join(errors)}"
+        )
+
+    def assign_pipeline(
+        self,
+        min_workers: int = 1,
+        wait_timeout_sec: float = 30.0,
+        ctx_size: int = 512,
+        kv_precision: str = "f16",
+        activation_dtype: str = "f32",
+        vram_utilization: float = 0.80,
+        gateway_worker_id: Optional[str] = None,
+    ) -> List[StageAssignment]:
+        wire_dtype = activation_dtype.strip().lower()
+        if wire_dtype not in ("f32", "f16"):
+            raise ValueError(f"Unsupported activation_dtype '{activation_dtype}'; expected 'f32' or 'f16'")
+
+        workers = self.registry.wait_for_workers(
+            model_id=self.model_id,
+            min_workers=min_workers,
+            timeout_sec=wait_timeout_sec,
+        )
+        model_info = self._inspect_target_model(workers)
+
+        assignments = LayerPlanner.plan(
+            model=model_info,
+            workers=workers,
+            ctx_size=ctx_size,
+            kv_precision=kv_precision,
+            vram_utilization=vram_utilization,
+            gateway_mode=self.gateway_mode,
+            gateway_worker_id=gateway_worker_id,
+        )
+
+        session_id = uuid.uuid4().hex[:12]
+
+        def send_assign(stage: StageAssignment) -> pb2.AssignStageResponse:
+            stub = self._get_worker_stub(stage.endpoint)
+            req = pb2.AssignStageRequest(
+                session_id=session_id,
+                model_id=self.model_id,
+                layer_start=stage.layer_start,
+                layer_end=stage.layer_end,
+                ctx_size=int(ctx_size),
+                next_peer_endpoint=stage.next_peer_endpoint,
+                is_tail=stage.is_tail,
+                kv_precision=kv_precision,
+                enable_gateway=stage.enable_gateway,
+                lm_head_device=self.lm_head_device,
+                activation_dtype=wire_dtype,
+                vram_utilization=float(vram_utilization),
+            )
+            return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
+
+        responses: Dict[int, pb2.AssignStageResponse] = {}
+        failures: List[str] = []
+        with futures.ThreadPoolExecutor(max_workers=len(assignments)) as pool:
+            future_map = {pool.submit(send_assign, stage): stage for stage in assignments}
+            for fut in futures.as_completed(future_map):
+                stage = future_map[fut]
+                try:
+                    resp = fut.result()
+                    if resp.ok:
+                        responses[stage.stage_index] = resp
+                    else:
+                        failures.append(f"{stage.worker_id}: {resp.error}")
+                except Exception as exc:
+                    failures.append(f"{stage.worker_id}: {exc}")
+
+        if failures:
+            for idx in responses:
+                stage = assignments[idx]
+                try:
+                    self._get_worker_stub(stage.endpoint).UnloadStage(
+                        pb2.UnloadStageRequest(session_id=session_id),
+                        timeout=RESET_TIMEOUT_SEC,
+                    )
+                except Exception:
+                    pass
+            raise RuntimeError(f"AssignStage failed: {'; '.join(failures)}")
+
+        for stage in assignments:
+            resp = responses[stage.stage_index]
+            stage.actual_ctx_size = int(resp.actual_ctx_size)
+            stage.n_resident_layers = int(resp.n_resident_layers)
+            stage.n_streamed_layers = int(resp.n_streamed_layers)
+            stage.active_backend = resp.active_backend
+
+        effective_ctx = min(s.actual_ctx_size for s in assignments)
+        if effective_ctx < ctx_size:
+            logger.warning(
+                "Effective ctx_size clamped from %d to %d due to tight worker memory",
+                ctx_size,
+                effective_ctx,
+            )
+
+        if self.gateway_mode == "server":
+            if self._gateway is None:
+                assert self._model_path is not None
+                gw = Gateway()
+                gw.initialize(
+                    model_path=str(self._model_path),
+                    lm_head_device=self.lm_head_device,
+                    gpu_device_id=self.gpu_device_id,
+                    n_threads=self.n_threads,
+                )
+                self._gateway = gw
+
+        self.session_id = session_id
+        self.model_info = model_info
+        self.assignments = assignments
+        self.effective_ctx_size = effective_ctx
+        self._activation_dtype = wire_dtype
+        return assignments
+
+    def reset_session(self) -> None:
+        if not self.assignments:
+            return
+        if self._gateway is not None:
+            self._gateway.reset()
+
+        req = pb2.ResetSessionRequest(session_id=self.session_id, propagate_downstream=False)
+        errors: List[str] = []
+        with futures.ThreadPoolExecutor(max_workers=len(self.assignments)) as pool:
+            future_map = {
+                pool.submit(
+                    self._get_worker_stub(stage.endpoint).ResetSession,
+                    req,
+                    timeout=RESET_TIMEOUT_SEC,
+                ): stage
+                for stage in self.assignments
+            }
+            for fut in futures.as_completed(future_map):
+                stage = future_map[fut]
+                try:
+                    resp = fut.result()
+                    if not resp.ok:
+                        errors.append(f"{stage.worker_id}: {resp.error}")
+                except Exception as exc:
+                    errors.append(f"{stage.worker_id}: {exc}")
+        if errors:
+            raise RuntimeError(f"ResetSession failed: {'; '.join(errors)}")
+
+    def run_batch(
+        self,
+        prompts: Sequence[str],
+        system_prompt: str = "",
+        max_tokens: int = 256,
+        sampling: Optional[SamplingParams] = None,
+        on_token: Optional[BatchTokenCallback] = None,
+    ) -> List[PromptResult]:
+        if not self.assignments:
+            raise RuntimeError("No active pipeline assigned; call assign_pipeline() first")
+
+        params = sampling or SamplingParams()
+        stage0_stub = self._get_worker_stub(self.assignments[0].endpoint)
+        results: List[PromptResult] = []
+
+        for idx, prompt in enumerate(prompts):
+            self.reset_session()
+
+            if self.gateway_mode == "server":
+                assert self._gateway is not None
+
+                def forward_fn(pkt: object, step_id: int) -> Tuple[bytes, List[StageTelemetry]]:
+                    msg = packet_to_proto(
+                        pkt,
+                        session_id=self.session_id,
+                        step_id=step_id,
+                        dtype=self._activation_dtype,
+                    )
+                    resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                    if not resp.ok:
+                        raise RuntimeError(f"ForwardActivation failed: {resp.error}")
+                    tels = [StageTelemetry.from_proto(t) for t in resp.stage_telemetry]
+                    return bytes(resp.final_hidden_vec), tels
+
+                def gw_on_token(tok_id: int, piece: str) -> None:
+                    if on_token is not None:
+                        on_token(idx, tok_id, piece)
+
+                res = self._gateway.run_prompt(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=max_tokens,
+                    effective_ctx_size=self.effective_ctx_size,
+                    sampling=params,
+                    forward_fn=forward_fn,
+                    on_token=gw_on_token if on_token is not None else None,
+                )
+                results.append(res)
+            else:
+                req = pb2.RunPromptRequest(
+                    session_id=self.session_id,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=int(max_tokens),
+                    effective_ctx_size=int(self.effective_ctx_size),
+                    sampler=params.to_proto(),
+                )
+                pieces: List[str] = []
+                gen_ids: List[int] = []
+                final_chunk: Optional[pb2.PromptStreamChunk] = None
+
+                for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
+                    if chunk.error:
+                        raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
+                    if not chunk.is_final:
+                        if chunk.text_piece:
+                            pieces.append(chunk.text_piece)
+                        if chunk.token_id >= 0:
+                            gen_ids.append(int(chunk.token_id))
+                        if on_token is not None:
+                            on_token(idx, int(chunk.token_id), chunk.text_piece)
+                    else:
+                        final_chunk = chunk
+
+                if final_chunk is None:
+                    raise RuntimeError("Worker RunPrompt stream ended without final summary chunk")
+
+                results.append(
+                    PromptResult(
+                        prompt=prompt,
+                        response_text="".join(pieces),
+                        generated_token_ids=gen_ids,
+                        stop_reason=final_chunk.stop_reason,
+                        prompt_tokens=int(final_chunk.prompt_tokens),
+                        generated_tokens=int(final_chunk.generated_tokens),
+                        prefill_ms=float(final_chunk.prefill_ms),
+                        decode_ms=float(final_chunk.decode_ms),
+                        prefill_telemetry=[
+                            StageTelemetry.from_proto(t) for t in final_chunk.prefill_telemetry
+                        ],
+                        last_decode_telemetry=[
+                            StageTelemetry.from_proto(t)
+                            for t in final_chunk.last_decode_telemetry
+                        ],
+                    )
+                )
+
+        return results
+
+    def unload_pipeline(self) -> None:
+        if self.assignments:
+            req = pb2.UnloadStageRequest(session_id=self.session_id)
+            for stage in self.assignments:
+                try:
+                    self._get_worker_stub(stage.endpoint).UnloadStage(req, timeout=RESET_TIMEOUT_SEC)
+                except Exception:
+                    pass
+        if self._gateway is not None:
+            self._gateway.close()
+            self._gateway = None
+        self.assignments = []
+        self.session_id = ""
+        self.effective_ctx_size = 0
+
+    def stop(self, grace: float = 2.0) -> None:
+        try:
+            self.unload_pipeline()
+        except Exception:
+            pass
+
+        with self._stub_lock:
+            for ch in self._channels.values():
+                try:
+                    ch.close()
+                except Exception:
+                    pass
+            self._channels.clear()
+            self._stubs.clear()
+
+        if self._server is not None:
+            stop_ev = self._server.stop(grace)
+            stop_ev.wait(timeout=max(grace, 0.0) + 1.0)
+            self._server = None
+        self._is_running = False
+        logger.info("CentralServer stopped.")

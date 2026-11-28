@@ -1,7 +1,21 @@
 [project]
 name = "opengp-active-node"
 version = "0.1.0"
-description = "Add your description here"
+description = "Distributed OpenGP active compute mesh and BOINC-style batch inference server"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "grpcio>=1.85.4",
+    "grpcio-tools>=1.85.4",
+    "protobuf>=7.36.2",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pybind11>=3.1.0",
+    "pytest>=9.2.0",
+]
