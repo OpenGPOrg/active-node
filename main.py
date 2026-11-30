@@ -1,4 +1,4 @@
-"""OpenGP Active Compute Mesh CLI (BOINC-style Central Server & Active Worker)."""
+"""OpenGP Active Compute Mesh CLI (BOINC-style Central Server, Submit/Status & Active Worker)."""
 
 from __future__ import annotations
 
@@ -10,19 +10,32 @@ import signal
 import socket
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List
+
+import grpc
 
 src_dir = Path(__file__).resolve().parent / "src"
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
-from opengp_mesh.common.config import DEFAULT_SERVER_PORT, DEFAULT_WORKER_PORT
-from opengp_mesh.common.models import PromptResult, SamplingParams
+from opengp_mesh.common.config import (
+    DEFAULT_SERVER_PORT,
+    DEFAULT_WORKER_PORT,
+    GRPC_CHANNEL_OPTIONS,
+    INSPECT_TIMEOUT_SEC,
+)
+from opengp_mesh.common.models import PromptResult, SamplingParams, StageTelemetry
+from opengp_mesh.proto import active_mesh_pb2 as pb2
+from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
 from opengp_mesh.worker import ActiveWorkerServer
 
 
-def _load_prompts(cli_prompts: List[str] | None, prompts_file: str | None) -> List[str]:
+def _load_prompts(
+    cli_prompts: List[str] | None,
+    prompts_file: str | None,
+    allow_empty: bool = False,
+) -> List[str]:
     prompts: List[str] = []
     if cli_prompts:
         prompts.extend(cli_prompts)
@@ -41,12 +54,14 @@ def _load_prompts(cli_prompts: List[str] | None, prompts_file: str | None) -> Li
                 prompts.append(str(obj["prompt"]))
             else:
                 prompts.append(line)
-    if not prompts:
+    if not prompts and not allow_empty:
         prompts.append("What is the capital of France? Answer concisely.")
     return prompts
 
 
-def _write_results_jsonl(out_path: str, model_id: str, gateway_mode: str, results: List[PromptResult]) -> None:
+def _write_results_jsonl(
+    out_path: str, model_id: str, gateway_mode: str, results: List[PromptResult]
+) -> None:
     path = Path(out_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
@@ -78,6 +93,87 @@ def _write_results_jsonl(out_path: str, model_id: str, gateway_mode: str, result
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _print_assignments(server: CentralServer) -> None:
+    print(
+        f"\nAssigned session={server.session_id} | model={server.model_id} "
+        f"| effective_ctx={server.effective_ctx_size} | stages={len(server.assignments)}"
+    )
+    for st in server.assignments:
+        print(
+            f"  Stage {st.stage_index}: worker={st.worker_id} ({st.endpoint}) "
+            f"layers=[{st.layer_start}..{st.layer_end}) backend={st.active_backend} "
+            f"resident={st.n_resident_layers} streamed={st.n_streamed_layers} "
+            f"gateway={st.enable_gateway} tail={st.is_tail}"
+        )
+
+
+def _print_prompt_stats(idx: int, res: PromptResult) -> None:
+    print(
+        f"\n[Prompt {idx + 1} Stats] prompt_tok={res.prompt_tokens} "
+        f"gen_tok={res.generated_tokens} stop={res.stop_reason} "
+        f"prefill={res.prefill_ms:.1f}ms decode={res.decode_ms:.1f}ms"
+    )
+    for t in res.prefill_telemetry:
+        print(
+            f"  Prefill [{t.worker_id} {t.layer_start}..{t.layer_end}]: "
+            f"compute={t.compute_ms:.2f}ms rpc={t.forward_rpc_ms:.2f}ms "
+            f"in={t.payload_in_bytes}B out={t.payload_out_bytes}B"
+        )
+
+
+def _print_cluster_status(status: pb2.ClusterStatusResponse) -> None:
+    print(
+        f"Cluster Status: gateway_mode={status.gateway_mode} | model_id={status.model_id} "
+        f"| pipeline_ready={status.pipeline_ready} | session={status.session_id or '<none>'} "
+        f"| effective_ctx={status.effective_ctx_size}"
+    )
+    print(f"Live Workers ({len(status.workers)}):")
+    for w in status.workers:
+        print(
+            f"  - {w.worker_id} ({w.endpoint}) | {w.hardware.device_name} "
+            f"| models={list(w.available_models)} | session={w.active_session_id or '<idle>'}"
+        )
+    if status.stages:
+        print(f"Active Pipeline Stages ({len(status.stages)}):")
+        for st in status.stages:
+            print(
+                f"  Stage {st.stage_index}: worker={st.worker_id} ({st.endpoint}) "
+                f"layers=[{st.layer_start}..{st.layer_end}) backend={st.active_backend} "
+                f"resident={st.n_resident_layers} streamed={st.n_streamed_layers} "
+                f"gateway={st.enable_gateway} tail={st.is_tail}"
+            )
+
+
+def _sampling_from_args(args: argparse.Namespace) -> SamplingParams:
+    return SamplingParams(
+        temperature=args.temp,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        min_p=args.min_p,
+        repeat_penalty=args.repeat_penalty,
+        repeat_last_n=args.repeat_last_n,
+        seed=args.seed,
+    )
+
+
+def _add_sampling_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--temp", type=float, default=0.7, help="Sampling temperature (<= 0 = greedy)")
+    parser.add_argument("--top-k", type=int, default=40, help="Top-K cutoff (0 = disabled)")
+    parser.add_argument("--top-p", type=float, default=0.90, help="Top-P nucleus cutoff")
+    parser.add_argument("--min-p", type=float, default=0.05, help="Min-P cutoff")
+    parser.add_argument("--repeat-penalty", type=float, default=1.10, help="Repetition penalty")
+    parser.add_argument("--repeat-last-n", type=int, default=64, help="Repetition lookback window")
+    parser.add_argument("--seed", type=int, default=0, help="PRNG seed (0 = random)")
+    parser.add_argument("--max-tokens", type=int, default=256, help="Max generated tokens per prompt")
+
+
+def _install_sigterm_handler() -> None:
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+
 def _run_worker(args: argparse.Namespace) -> int:
     models_dirs = list(args.models_dir or [])
     if not models_dirs and not args.model:
@@ -98,16 +194,19 @@ def _run_worker(args: argparse.Namespace) -> int:
         n_threads=args.threads,
         vram_utilization=args.vram_util,
     )
-    worker.start(register=bool(args.server))
+    wait_for_reg = args.register_timeout > 0.0
+    reg_timeout = args.register_timeout if wait_for_reg else 15.0
+    worker.start(
+        register=bool(args.server),
+        register_timeout=reg_timeout,
+        wait_for_registration=wait_for_reg,
+    )
     print(
         f"Worker [{worker.worker_id}] listening at {worker.advertise_endpoint} "
         f"| hardware={worker.hardware.device_name} | models={worker.catalog.available_models()}"
     )
 
-    def _handle_sig(_signum: int, _frame: object) -> None:
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, _handle_sig)
+    _install_sigterm_handler()
     try:
         worker.wait_for_termination()
     except KeyboardInterrupt:
@@ -116,17 +215,53 @@ def _run_worker(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_server(args: argparse.Namespace) -> int:
-    prompts = _load_prompts(args.prompts, args.prompts_file)
-    sampling = SamplingParams(
-        temperature=args.temp,
-        top_k=args.top_k,
-        top_p=args.top_p,
-        min_p=args.min_p,
-        repeat_penalty=args.repeat_penalty,
-        repeat_last_n=args.repeat_last_n,
-        seed=args.seed,
+def _run_local_batch_and_print(
+    server: CentralServer,
+    prompts: List[str],
+    system_prompt: str,
+    max_tokens: int,
+    sampling: SamplingParams,
+    out_path: str | None = None,
+) -> None:
+    current_idx = [-1]
+
+    def on_token(prompt_idx: int, _token_id: int, piece: str) -> None:
+        if prompt_idx != current_idx[0]:
+            current_idx[0] = prompt_idx
+            print(f"\n=== Prompt {prompt_idx + 1}/{len(prompts)}: {prompts[prompt_idx]!r} ===")
+        print(piece, end="", flush=True)
+
+    results = server.run_batch(
+        prompts=prompts,
+        system_prompt=system_prompt,
+        max_tokens=max_tokens,
+        sampling=sampling,
+        on_token=on_token,
     )
+    print()
+    for idx, res in enumerate(results):
+        _print_prompt_stats(idx, res)
+
+    if out_path:
+        _write_results_jsonl(out_path, server.model_id, server.gateway_mode, results)
+        print(f"\nWrote batch results to {out_path}")
+
+
+def _run_server(args: argparse.Namespace) -> int:
+    if args.serve and args.interactive:
+        print("Error: --serve and --interactive cannot be combined", file=sys.stderr)
+        return 2
+
+    allow_empty = bool(args.serve or args.interactive)
+    prompts = _load_prompts(args.prompts, args.prompts_file, allow_empty=allow_empty)
+    sampling = _sampling_from_args(args)
+
+    if args.wait_timeout is not None:
+        wait_timeout = float(args.wait_timeout)
+    elif args.serve:
+        wait_timeout = None
+    else:
+        wait_timeout = 60.0
 
     server = CentralServer(
         host=args.host,
@@ -143,64 +278,166 @@ def _run_server(args: argparse.Namespace) -> int:
     )
     print(f"Waiting for at least {args.min_workers} active worker(s)...")
 
+    _install_sigterm_handler()
     try:
-        assignments = server.assign_pipeline(
+        server.assign_pipeline(
             min_workers=args.min_workers,
-            wait_timeout_sec=args.wait_timeout,
+            wait_timeout_sec=wait_timeout,
             ctx_size=args.ctx_size,
             kv_precision=args.kv_precision,
             activation_dtype=args.dtype,
             vram_utilization=args.vram_util,
             gateway_worker_id=args.gateway_worker,
         )
+        _print_assignments(server)
 
-        print(
-            f"\nAssigned session={server.session_id} | model={server.model_id} "
-            f"| effective_ctx={server.effective_ctx_size} | stages={len(assignments)}"
-        )
-        for st in assignments:
-            print(
-                f"  Stage {st.stage_index}: worker={st.worker_id} ({st.endpoint}) "
-                f"layers=[{st.layer_start}..{st.layer_end}) backend={st.active_backend} "
-                f"resident={st.n_resident_layers} streamed={st.n_streamed_layers} "
-                f"gateway={st.enable_gateway} tail={st.is_tail}"
+        if prompts:
+            _run_local_batch_and_print(
+                server=server,
+                prompts=prompts,
+                system_prompt=args.system,
+                max_tokens=args.max_tokens,
+                sampling=sampling,
+                out_path=args.out,
             )
 
-        current_idx = [-1]
+        if args.interactive:
+            print("\nInteractive mode ready. Type /status for cluster info, /quit to exit.\n")
+            while True:
+                try:
+                    line = input("> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    break
+                if not line:
+                    continue
+                if line in ("/quit", "/exit"):
+                    break
+                if line == "/status":
+                    _print_cluster_status(server.handle_get_cluster_status())
+                    print()
+                    continue
 
-        def on_token(prompt_idx: int, _token_id: int, piece: str) -> None:
-            if prompt_idx != current_idx[0]:
-                current_idx[0] = prompt_idx
-                print(f"\n=== Prompt {prompt_idx + 1}/{len(prompts)}: {prompts[prompt_idx]!r} ===")
-            print(piece, end="", flush=True)
+                def on_tok(_idx: int, _tid: int, piece: str) -> None:
+                    print(piece, end="", flush=True)
 
-        results = server.run_batch(
-            prompts=prompts,
-            system_prompt=args.system,
-            max_tokens=args.max_tokens,
-            sampling=sampling,
-            on_token=on_token,
-        )
-        print()
-        for idx, res in enumerate(results):
+                res = server.run_batch(
+                    prompts=[line],
+                    system_prompt=args.system,
+                    max_tokens=args.max_tokens,
+                    sampling=sampling,
+                    on_token=on_tok,
+                )[0]
+                print()
+                _print_prompt_stats(0, res)
+                print()
+
+        elif args.serve:
+            connect_host = "127.0.0.1" if server.host in ("0.0.0.0", "::", "") else server.host
             print(
-                f"\n[Prompt {idx + 1} Stats] prompt_tok={res.prompt_tokens} "
-                f"gen_tok={res.generated_tokens} stop={res.stop_reason} "
-                f"prefill={res.prefill_ms:.1f}ms decode={res.decode_ms:.1f}ms"
+                f"\nBOINC daemon ready at {connect_host}:{server.port}. "
+                f"Submit jobs with:\n"
+                f"  .venv/bin/python main.py submit --server {connect_host}:{server.port} "
+                f"--prompts \"Your prompt here\"\n"
+                f"Inspect cluster with:\n"
+                f"  .venv/bin/python main.py status --server {connect_host}:{server.port}\n"
+                f"Press Ctrl+C to shut down."
             )
-            for t in res.prefill_telemetry:
-                print(
-                    f"  Prefill [{t.worker_id} {t.layer_start}..{t.layer_end}]: "
-                    f"compute={t.compute_ms:.2f}ms rpc={t.forward_rpc_ms:.2f}ms "
-                    f"in={t.payload_in_bytes}B out={t.payload_out_bytes}B"
-                )
+            try:
+                server.wait_for_termination()
+            except KeyboardInterrupt:
+                print("\nShutting down CentralServer daemon...")
 
-        if args.out:
-            _write_results_jsonl(args.out, server.model_id, server.gateway_mode, results)
-            print(f"\nWrote batch results to {args.out}")
+    except KeyboardInterrupt:
+        print("\nInterrupted; shutting down CentralServer...")
     finally:
         server.stop()
     return 0
+
+
+def _run_submit(args: argparse.Namespace) -> int:
+    prompts = _load_prompts(args.prompts, args.prompts_file, allow_empty=False)
+    sampling = _sampling_from_args(args)
+
+    channel = grpc.insecure_channel(args.server, options=GRPC_CHANNEL_OPTIONS)
+    stub = pb2_grpc.CoordinatorServiceStub(channel)
+    try:
+        status = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=INSPECT_TIMEOUT_SEC)
+        if not status.pipeline_ready:
+            print(
+                f"Error: CentralServer at {args.server} has no active pipeline ready yet "
+                f"(live workers={len(status.workers)}).",
+                file=sys.stderr,
+            )
+            return 1
+
+        req = pb2.SubmitBatchRequest(
+            prompts=prompts,
+            system_prompt=args.system,
+            max_tokens=int(args.max_tokens),
+            sampler=sampling.to_proto(),
+        )
+
+        current_idx = -1
+        pieces_by_idx: Dict[int, List[str]] = {}
+        tokens_by_idx: Dict[int, List[int]] = {}
+        results: List[PromptResult] = []
+
+        for event in stub.SubmitBatch(req):
+            if event.error:
+                print(f"\nError from CentralServer: {event.error}", file=sys.stderr)
+                return 1
+            if event.batch_done:
+                break
+            if event.prompt_done:
+                p_idx = int(event.prompt_index)
+                res = PromptResult(
+                    prompt=event.prompt,
+                    response_text="".join(pieces_by_idx.get(p_idx, [])),
+                    generated_token_ids=tokens_by_idx.get(p_idx, []),
+                    stop_reason=event.stop_reason,
+                    prompt_tokens=int(event.prompt_tokens),
+                    generated_tokens=int(event.generated_tokens),
+                    prefill_ms=float(event.prefill_ms),
+                    decode_ms=float(event.decode_ms),
+                    prefill_telemetry=[StageTelemetry.from_proto(t) for t in event.prefill_telemetry],
+                    last_decode_telemetry=[
+                        StageTelemetry.from_proto(t) for t in event.last_decode_telemetry
+                    ],
+                )
+                results.append(res)
+                print()
+                _print_prompt_stats(p_idx, res)
+            else:
+                p_idx = int(event.prompt_index)
+                if p_idx != current_idx:
+                    current_idx = p_idx
+                    print(
+                        f"\n=== Prompt {p_idx + 1}/{len(prompts)}: {event.prompt!r} ==="
+                    )
+                if event.text_piece:
+                    pieces_by_idx.setdefault(p_idx, []).append(event.text_piece)
+                    print(event.text_piece, end="", flush=True)
+                if event.token_id >= 0:
+                    tokens_by_idx.setdefault(p_idx, []).append(int(event.token_id))
+
+        if args.out:
+            _write_results_jsonl(args.out, status.model_id, status.gateway_mode, results)
+            print(f"\nWrote batch results to {args.out}")
+        return 0
+    finally:
+        channel.close()
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    channel = grpc.insecure_channel(args.server, options=GRPC_CHANNEL_OPTIONS)
+    stub = pb2_grpc.CoordinatorServiceStub(channel)
+    try:
+        status = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=INSPECT_TIMEOUT_SEC)
+        _print_cluster_status(status)
+        return 0
+    finally:
+        channel.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -232,9 +469,15 @@ def build_parser() -> argparse.ArgumentParser:
     wp.add_argument("--gpu-id", type=int, default=-1, help="GPU device index (-1 = auto)")
     wp.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto)")
     wp.add_argument("--vram-util", type=float, default=0.80, help="VRAM utilization fraction")
+    wp.add_argument(
+        "--register-timeout",
+        type=float,
+        default=0.0,
+        help="Seconds to block waiting for server at startup (0 = retry in background & auto-re-register)",
+    )
 
     # server subcommand
-    sp = sub.add_parser("server", help="Start BOINC-style Central Server & run a batch inference job")
+    sp = sub.add_parser("server", help="Start BOINC-style Central Server (one-shot, --interactive, or --serve)")
     sp.add_argument("--host", default="0.0.0.0", help="Host address to bind server gRPC endpoint")
     sp.add_argument("--port", type=int, default=DEFAULT_SERVER_PORT, help="Port to bind server gRPC endpoint")
     sp.add_argument(
@@ -249,22 +492,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--prompts-file", default=None, help="Path to newline-separated prompts or JSONL file")
     sp.add_argument("--system", default="", help="Optional system prompt")
     sp.add_argument("--out", default=None, help="Optional output JSONL file path")
+    sp.add_argument("--serve", action="store_true", help="Stay running as a persistent BOINC daemon accepting submit/status RPCs")
+    sp.add_argument("-i", "--interactive", action="store_true", help="Run an interactive terminal prompt loop on the assigned pipeline")
     sp.add_argument("--min-workers", type=int, default=1, help="Minimum workers required before planning")
-    sp.add_argument("--wait-timeout", type=float, default=60.0, help="Seconds to wait for workers")
+    sp.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for workers (default: 60s, or wait indefinitely with --serve)",
+    )
     sp.add_argument("--ctx-size", type=int, default=512, help="Requested KV context size")
     sp.add_argument("--kv-precision", choices=["f16", "f32"], default="f16", help="KV cache precision")
     sp.add_argument("--dtype", choices=["f32", "f16"], default="f32", help="Inter-node wire activation dtype")
     sp.add_argument("--lm-head", choices=["cpu", "auto", "gpu"], default="cpu", help="LM Head placement")
     sp.add_argument("--vram-util", type=float, default=0.80, help="VRAM utilization fraction")
     sp.add_argument("--gateway-worker", default=None, help="Explicit worker_id for Gateway in worker mode")
-    sp.add_argument("--temp", type=float, default=0.7, help="Sampling temperature (<= 0 = greedy)")
-    sp.add_argument("--top-k", type=int, default=40, help="Top-K cutoff (0 = disabled)")
-    sp.add_argument("--top-p", type=float, default=0.90, help="Top-P nucleus cutoff")
-    sp.add_argument("--min-p", type=float, default=0.05, help="Min-P cutoff")
-    sp.add_argument("--repeat-penalty", type=float, default=1.10, help="Repetition penalty")
-    sp.add_argument("--repeat-last-n", type=int, default=64, help="Repetition lookback window")
-    sp.add_argument("--seed", type=int, default=0, help="PRNG seed (0 = random)")
-    sp.add_argument("--max-tokens", type=int, default=256, help="Max generated tokens per prompt")
+    _add_sampling_args(sp)
+
+    # submit subcommand
+    subp = sub.add_parser("submit", help="Submit a batch of prompts to a running Central Server (--serve)")
+    subp.add_argument("--server", default=f"127.0.0.1:{DEFAULT_SERVER_PORT}", help="Central server host:port")
+    subp.add_argument("--prompts", "--prompt", dest="prompts", action="append", default=None, help="Prompt text (repeatable)")
+    subp.add_argument("--prompts-file", default=None, help="Path to newline-separated prompts or JSONL file")
+    subp.add_argument("--system", default="", help="Optional system prompt")
+    subp.add_argument("--out", default=None, help="Optional output JSONL file path")
+    _add_sampling_args(subp)
+
+    # status subcommand
+    stp = sub.add_parser("status", help="Inspect workers and assigned pipeline stages on a running Central Server")
+    stp.add_argument("--server", default=f"127.0.0.1:{DEFAULT_SERVER_PORT}", help="Central server host:port")
 
     return parser
 
@@ -280,6 +536,10 @@ def main() -> None:
         sys.exit(_run_worker(args))
     elif args.command == "server":
         sys.exit(_run_server(args))
+    elif args.command == "submit":
+        sys.exit(_run_submit(args))
+    elif args.command == "status":
+        sys.exit(_run_status(args))
 
 
 if __name__ == "__main__":

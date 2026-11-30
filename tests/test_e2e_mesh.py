@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent import futures
+import socket
 import subprocess
 import threading
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
+import grpc
+
+from opengp_mesh.common.config import GRPC_CHANNEL_OPTIONS
 from opengp_mesh.common.models import SamplingParams
+from opengp_mesh.proto import active_mesh_pb2 as pb2
+from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
 from opengp_mesh.worker import ActiveWorkerServer
 
@@ -258,3 +265,151 @@ def test_effective_ctx_size_enforcement_and_clean_teardown(tmp_path: Path) -> No
         and (t.name.startswith("worker-hb-") or t.name.startswith("run-prompt-"))
     ]
     assert leaked == []
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_worker_starts_before_server_and_auto_reregisters_on_restart(tmp_path: Path) -> None:
+    model_path = write_tiny_llama_gguf(tmp_path / "tiny_rejoin.gguf", n_layers=6)
+    expected = _run_opengp_infer_greedy(model_path, "Hello world", max_tokens=6, ctx_size=128)
+    server_port = _pick_free_port()
+
+    # Start 2 workers BEFORE any CentralServer is running (wait_for_registration=False)
+    workers: List[ActiveWorkerServer] = []
+    for idx in range(2):
+        w = ActiveWorkerServer(
+            worker_id=f"pre-w{idx}",
+            server_endpoint=f"127.0.0.1:{server_port}",
+            host="127.0.0.1",
+            port=0,
+            advertise_host="127.0.0.1",
+            model_paths=[model_path],
+            device="cpu",
+            n_threads=2,
+        )
+        w.start(register=True, wait_for_registration=False)
+        workers.append(w)
+
+    greedy = SamplingParams(temperature=0.0, repeat_penalty=1.0)
+
+    try:
+        # Boot Server #1 -> workers auto-register in background without restarting workers
+        srv1 = CentralServer(
+            host="127.0.0.1",
+            port=server_port,
+            gateway_mode="server",
+            model_path=model_path,
+            heartbeat_interval_sec=0.3,
+            lm_head_device="cpu",
+        )
+        srv1.start()
+        try:
+            assignments1 = srv1.assign_pipeline(min_workers=2, wait_timeout_sec=10.0, ctx_size=128)
+            assert [(a.layer_start, a.layer_end) for a in assignments1] == [(0, 3), (3, 6)]
+            res1 = srv1.run_batch(["Hello world"], max_tokens=6, sampling=greedy)[0]
+            assert res1.response_text == expected
+        finally:
+            srv1.stop()
+
+        # Boot Server #2 on the SAME port (in worker gateway mode) while same workers keep running
+        srv2 = CentralServer(
+            host="127.0.0.1",
+            port=server_port,
+            gateway_mode="worker",
+            model_id="tiny_rejoin.gguf",
+            heartbeat_interval_sec=0.3,
+            lm_head_device="cpu",
+        )
+        srv2.start()
+        try:
+            assignments2 = srv2.assign_pipeline(min_workers=2, wait_timeout_sec=10.0, ctx_size=128)
+            assert [(a.layer_start, a.layer_end) for a in assignments2] == [(0, 3), (3, 6)]
+            res2 = srv2.run_batch(["Hello world"], max_tokens=6, sampling=greedy)[0]
+            assert res2.response_text == expected
+        finally:
+            srv2.stop()
+    finally:
+        for w in workers:
+            w.stop()
+
+
+def test_daemon_status_and_concurrent_submit_batch_parity(tmp_path: Path) -> None:
+    model_path = write_tiny_llama_gguf(tmp_path / "tiny_daemon.gguf", n_layers=6)
+    prompts = ["Hello world", "Testing OpenGP"]
+    max_tokens = 8
+    ctx_size = 128
+
+    baseline = [
+        _run_opengp_infer_greedy(model_path, p, max_tokens=max_tokens, ctx_size=ctx_size)
+        for p in prompts
+    ]
+
+    srv = CentralServer(
+        host="127.0.0.1",
+        port=0,
+        gateway_mode="server",
+        model_path=model_path,
+        lm_head_device="cpu",
+    )
+    srv.start()
+    workers = _boot_workers(model_path, srv.port, count=2)
+    try:
+        srv.assign_pipeline(min_workers=2, wait_timeout_sec=10.0, ctx_size=ctx_size)
+
+        channel = grpc.insecure_channel(f"127.0.0.1:{srv.port}", options=GRPC_CHANNEL_OPTIONS)
+        try:
+            stub = pb2_grpc.CoordinatorServiceStub(channel)
+            status = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=10.0)
+            assert status.ok is True
+            assert status.pipeline_ready is True
+            assert status.gateway_mode == "server"
+            assert status.model_id == "tiny_daemon.gguf"
+            assert status.effective_ctx_size == ctx_size
+            assert len(status.workers) == 2
+            assert [(s.layer_start, s.layer_end) for s in status.stages] == [(0, 3), (3, 6)]
+
+            greedy_proto = SamplingParams(temperature=0.0, repeat_penalty=1.0).to_proto()
+
+            def run_submit_job() -> Tuple[List[str], List[int], bool]:
+                req = pb2.SubmitBatchRequest(
+                    prompts=prompts,
+                    max_tokens=max_tokens,
+                    sampler=greedy_proto,
+                )
+                pieces: Dict[int, List[str]] = {0: [], 1: []}
+                prompt_done_indices: List[int] = []
+                saw_batch_done = False
+
+                for ev in stub.SubmitBatch(req, timeout=30.0):
+                    assert not ev.error, f"SubmitBatch error: {ev.error}"
+                    if ev.batch_done:
+                        saw_batch_done = True
+                        break
+                    if ev.prompt_done:
+                        prompt_done_indices.append(int(ev.prompt_index))
+                    else:
+                        if ev.text_piece:
+                            pieces[int(ev.prompt_index)].append(ev.text_piece)
+
+                return ["".join(pieces[0]), "".join(pieces[1])], prompt_done_indices, saw_batch_done
+
+            with futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(run_submit_job)
+                fut_b = pool.submit(run_submit_job)
+                out_a, done_a, batch_a = fut_a.result()
+                out_b, done_b, batch_b = fut_b.result()
+
+            assert batch_a is True and batch_b is True
+            assert done_a == [0, 1] and done_b == [0, 1]
+            assert out_a == baseline
+            assert out_b == baseline
+        finally:
+            channel.close()
+    finally:
+        for w in workers:
+            w.stop()
+        srv.stop()

@@ -45,6 +45,16 @@ class CoordinatorServiceStub:
                 request_serializer=active__mesh__pb2.HeartbeatRequest.SerializeToString,
                 response_deserializer=active__mesh__pb2.HeartbeatResponse.FromString,
                 _registered_method=True)
+        self.GetClusterStatus = channel.unary_unary(
+                '/opengp.mesh.CoordinatorService/GetClusterStatus',
+                request_serializer=active__mesh__pb2.ClusterStatusRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.ClusterStatusResponse.FromString,
+                _registered_method=True)
+        self.SubmitBatch = channel.unary_stream(
+                '/opengp.mesh.CoordinatorService/SubmitBatch',
+                request_serializer=active__mesh__pb2.SubmitBatchRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.BatchStreamEvent.FromString,
+                _registered_method=True)
 
 
 class CoordinatorServiceServicer:
@@ -63,6 +73,18 @@ class CoordinatorServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetClusterStatus(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubmitBatch(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CoordinatorServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -75,6 +97,16 @@ def add_CoordinatorServiceServicer_to_server(servicer, server):
                     servicer.Heartbeat,
                     request_deserializer=active__mesh__pb2.HeartbeatRequest.FromString,
                     response_serializer=active__mesh__pb2.HeartbeatResponse.SerializeToString,
+            ),
+            'GetClusterStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetClusterStatus,
+                    request_deserializer=active__mesh__pb2.ClusterStatusRequest.FromString,
+                    response_serializer=active__mesh__pb2.ClusterStatusResponse.SerializeToString,
+            ),
+            'SubmitBatch': grpc.unary_stream_rpc_method_handler(
+                    servicer.SubmitBatch,
+                    request_deserializer=active__mesh__pb2.SubmitBatchRequest.FromString,
+                    response_serializer=active__mesh__pb2.BatchStreamEvent.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -132,6 +164,60 @@ class CoordinatorService:
             '/opengp.mesh.CoordinatorService/Heartbeat',
             active__mesh__pb2.HeartbeatRequest.SerializeToString,
             active__mesh__pb2.HeartbeatResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetClusterStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/opengp.mesh.CoordinatorService/GetClusterStatus',
+            active__mesh__pb2.ClusterStatusRequest.SerializeToString,
+            active__mesh__pb2.ClusterStatusResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/opengp.mesh.CoordinatorService/SubmitBatch',
+            active__mesh__pb2.SubmitBatchRequest.SerializeToString,
+            active__mesh__pb2.BatchStreamEvent.FromString,
             options,
             channel_credentials,
             insecure,

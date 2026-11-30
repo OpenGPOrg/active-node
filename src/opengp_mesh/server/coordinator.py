@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import uuid
 from concurrent import futures
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import grpc
 
@@ -46,11 +47,10 @@ BatchTokenCallback = Callable[[int, int, str], None]
 
 
 class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
-    """gRPC service accepting active worker registrations and heartbeats."""
+    """gRPC service accepting active worker registrations, heartbeats, status, and batch jobs."""
 
-    def __init__(self, registry: WorkerRegistry, heartbeat_interval_sec: float) -> None:
-        self._registry = registry
-        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+    def __init__(self, owner: "CentralServer") -> None:
+        self._owner = owner
 
     def RegisterWorker(
         self, request: pb2.RegisterWorkerRequest, context: grpc.ServicerContext
@@ -61,7 +61,7 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
                 error="worker_id and endpoint are required",
             )
         hw = HardwareInfo.from_proto(request.hardware)
-        self._registry.register(
+        self._owner.registry.register(
             worker_id=request.worker_id,
             endpoint=request.endpoint,
             hardware=hw,
@@ -76,13 +76,13 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
         )
         return pb2.RegisterWorkerResponse(
             ok=True,
-            heartbeat_interval_sec=self._heartbeat_interval_sec,
+            heartbeat_interval_sec=self._owner.heartbeat_interval_sec,
         )
 
     def Heartbeat(
         self, request: pb2.HeartbeatRequest, context: grpc.ServicerContext
     ) -> pb2.HeartbeatResponse:
-        ok = self._registry.heartbeat(
+        ok = self._owner.registry.heartbeat(
             worker_id=request.worker_id,
             active_session_id=request.active_session_id,
             vram_used_bytes=int(request.vram_used_bytes),
@@ -91,6 +91,14 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
             ok=ok,
             error="" if ok else f"Unknown worker '{request.worker_id}'",
         )
+
+    def GetClusterStatus(
+        self, request: pb2.ClusterStatusRequest, context: grpc.ServicerContext
+    ) -> pb2.ClusterStatusResponse:
+        return self._owner.handle_get_cluster_status()
+
+    def SubmitBatch(self, request: pb2.SubmitBatchRequest, context: grpc.ServicerContext):
+        yield from self._owner.handle_submit_batch(request, context)
 
 
 class CentralServer:
@@ -142,6 +150,7 @@ class CentralServer:
         self._is_running = False
 
         self._stub_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
         self._channels: Dict[str, grpc.Channel] = {}
         self._stubs: Dict[str, pb2_grpc.ActiveWorkerServiceStub] = {}
 
@@ -160,7 +169,7 @@ class CentralServer:
             options=GRPC_SERVER_OPTIONS,
         )
         pb2_grpc.add_CoordinatorServiceServicer_to_server(
-            _CoordinatorServicer(self.registry, self.heartbeat_interval_sec),
+            _CoordinatorServicer(self),
             self._server,
         )
         bound_port = self._server.add_insecure_port(f"{self.host}:{self.port}")
@@ -217,7 +226,7 @@ class CentralServer:
     def assign_pipeline(
         self,
         min_workers: int = 1,
-        wait_timeout_sec: float = 30.0,
+        wait_timeout_sec: Optional[float] = 30.0,
         ctx_size: int = 512,
         kv_precision: str = "f16",
         activation_dtype: str = "f32",
@@ -233,98 +242,100 @@ class CentralServer:
             min_workers=min_workers,
             timeout_sec=wait_timeout_sec,
         )
-        model_info = self._inspect_target_model(workers)
 
-        assignments = LayerPlanner.plan(
-            model=model_info,
-            workers=workers,
-            ctx_size=ctx_size,
-            kv_precision=kv_precision,
-            vram_utilization=vram_utilization,
-            gateway_mode=self.gateway_mode,
-            gateway_worker_id=gateway_worker_id,
-        )
+        with self._batch_lock:
+            model_info = self._inspect_target_model(workers)
 
-        session_id = uuid.uuid4().hex[:12]
-
-        def send_assign(stage: StageAssignment) -> pb2.AssignStageResponse:
-            stub = self._get_worker_stub(stage.endpoint)
-            req = pb2.AssignStageRequest(
-                session_id=session_id,
-                model_id=self.model_id,
-                layer_start=stage.layer_start,
-                layer_end=stage.layer_end,
-                ctx_size=int(ctx_size),
-                next_peer_endpoint=stage.next_peer_endpoint,
-                is_tail=stage.is_tail,
+            assignments = LayerPlanner.plan(
+                model=model_info,
+                workers=workers,
+                ctx_size=ctx_size,
                 kv_precision=kv_precision,
-                enable_gateway=stage.enable_gateway,
-                lm_head_device=self.lm_head_device,
-                activation_dtype=wire_dtype,
-                vram_utilization=float(vram_utilization),
-            )
-            return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
-
-        responses: Dict[int, pb2.AssignStageResponse] = {}
-        failures: List[str] = []
-        with futures.ThreadPoolExecutor(max_workers=len(assignments)) as pool:
-            future_map = {pool.submit(send_assign, stage): stage for stage in assignments}
-            for fut in futures.as_completed(future_map):
-                stage = future_map[fut]
-                try:
-                    resp = fut.result()
-                    if resp.ok:
-                        responses[stage.stage_index] = resp
-                    else:
-                        failures.append(f"{stage.worker_id}: {resp.error}")
-                except Exception as exc:
-                    failures.append(f"{stage.worker_id}: {exc}")
-
-        if failures:
-            for idx in responses:
-                stage = assignments[idx]
-                try:
-                    self._get_worker_stub(stage.endpoint).UnloadStage(
-                        pb2.UnloadStageRequest(session_id=session_id),
-                        timeout=RESET_TIMEOUT_SEC,
-                    )
-                except Exception:
-                    pass
-            raise RuntimeError(f"AssignStage failed: {'; '.join(failures)}")
-
-        for stage in assignments:
-            resp = responses[stage.stage_index]
-            stage.actual_ctx_size = int(resp.actual_ctx_size)
-            stage.n_resident_layers = int(resp.n_resident_layers)
-            stage.n_streamed_layers = int(resp.n_streamed_layers)
-            stage.active_backend = resp.active_backend
-
-        effective_ctx = min(s.actual_ctx_size for s in assignments)
-        if effective_ctx < ctx_size:
-            logger.warning(
-                "Effective ctx_size clamped from %d to %d due to tight worker memory",
-                ctx_size,
-                effective_ctx,
+                vram_utilization=vram_utilization,
+                gateway_mode=self.gateway_mode,
+                gateway_worker_id=gateway_worker_id,
             )
 
-        if self.gateway_mode == "server":
-            if self._gateway is None:
-                assert self._model_path is not None
-                gw = Gateway()
-                gw.initialize(
-                    model_path=str(self._model_path),
+            session_id = uuid.uuid4().hex[:12]
+
+            def send_assign(stage: StageAssignment) -> pb2.AssignStageResponse:
+                stub = self._get_worker_stub(stage.endpoint)
+                req = pb2.AssignStageRequest(
+                    session_id=session_id,
+                    model_id=self.model_id,
+                    layer_start=stage.layer_start,
+                    layer_end=stage.layer_end,
+                    ctx_size=int(ctx_size),
+                    next_peer_endpoint=stage.next_peer_endpoint,
+                    is_tail=stage.is_tail,
+                    kv_precision=kv_precision,
+                    enable_gateway=stage.enable_gateway,
                     lm_head_device=self.lm_head_device,
-                    gpu_device_id=self.gpu_device_id,
-                    n_threads=self.n_threads,
+                    activation_dtype=wire_dtype,
+                    vram_utilization=float(vram_utilization),
                 )
-                self._gateway = gw
+                return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
 
-        self.session_id = session_id
-        self.model_info = model_info
-        self.assignments = assignments
-        self.effective_ctx_size = effective_ctx
-        self._activation_dtype = wire_dtype
-        return assignments
+            responses: Dict[int, pb2.AssignStageResponse] = {}
+            failures: List[str] = []
+            with futures.ThreadPoolExecutor(max_workers=len(assignments)) as pool:
+                future_map = {pool.submit(send_assign, stage): stage for stage in assignments}
+                for fut in futures.as_completed(future_map):
+                    stage = future_map[fut]
+                    try:
+                        resp = fut.result()
+                        if resp.ok:
+                            responses[stage.stage_index] = resp
+                        else:
+                            failures.append(f"{stage.worker_id}: {resp.error}")
+                    except Exception as exc:
+                        failures.append(f"{stage.worker_id}: {exc}")
+
+            if failures:
+                for idx in responses:
+                    stage = assignments[idx]
+                    try:
+                        self._get_worker_stub(stage.endpoint).UnloadStage(
+                            pb2.UnloadStageRequest(session_id=session_id),
+                            timeout=RESET_TIMEOUT_SEC,
+                        )
+                    except Exception:
+                        pass
+                raise RuntimeError(f"AssignStage failed: {'; '.join(failures)}")
+
+            for stage in assignments:
+                resp = responses[stage.stage_index]
+                stage.actual_ctx_size = int(resp.actual_ctx_size)
+                stage.n_resident_layers = int(resp.n_resident_layers)
+                stage.n_streamed_layers = int(resp.n_streamed_layers)
+                stage.active_backend = resp.active_backend
+
+            effective_ctx = min(s.actual_ctx_size for s in assignments)
+            if effective_ctx < ctx_size:
+                logger.warning(
+                    "Effective ctx_size clamped from %d to %d due to tight worker memory",
+                    ctx_size,
+                    effective_ctx,
+                )
+
+            if self.gateway_mode == "server":
+                if self._gateway is None:
+                    assert self._model_path is not None
+                    gw = Gateway()
+                    gw.initialize(
+                        model_path=str(self._model_path),
+                        lm_head_device=self.lm_head_device,
+                        gpu_device_id=self.gpu_device_id,
+                        n_threads=self.n_threads,
+                    )
+                    self._gateway = gw
+
+            self.session_id = session_id
+            self.model_info = model_info
+            self.assignments = assignments
+            self.effective_ctx_size = effective_ctx
+            self._activation_dtype = wire_dtype
+            return assignments
 
     def reset_session(self) -> None:
         if not self.assignments:
@@ -354,6 +365,97 @@ class CentralServer:
         if errors:
             raise RuntimeError(f"ResetSession failed: {'; '.join(errors)}")
 
+    def _run_single_prompt_locked(
+        self,
+        prompt_idx: int,
+        prompt: str,
+        system_prompt: str,
+        max_tokens: int,
+        params: SamplingParams,
+        on_token: Optional[BatchTokenCallback] = None,
+    ) -> PromptResult:
+        if not self.assignments:
+            raise RuntimeError("No active pipeline assigned; call assign_pipeline() first")
+
+        self.reset_session()
+        stage0_stub = self._get_worker_stub(self.assignments[0].endpoint)
+
+        if self.gateway_mode == "server":
+            assert self._gateway is not None
+
+            def forward_fn(pkt: object, step_id: int) -> Tuple[bytes, List[StageTelemetry]]:
+                msg = packet_to_proto(
+                    pkt,
+                    session_id=self.session_id,
+                    step_id=step_id,
+                    dtype=self._activation_dtype,
+                )
+                resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                if not resp.ok:
+                    raise RuntimeError(f"ForwardActivation failed: {resp.error}")
+                tels = [StageTelemetry.from_proto(t) for t in resp.stage_telemetry]
+                return bytes(resp.final_hidden_vec), tels
+
+            def gw_on_token(tok_id: int, piece: str) -> None:
+                if on_token is not None:
+                    on_token(prompt_idx, tok_id, piece)
+
+            return self._gateway.run_prompt(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                effective_ctx_size=self.effective_ctx_size,
+                sampling=params,
+                forward_fn=forward_fn,
+                on_token=gw_on_token if on_token is not None else None,
+            )
+
+        req = pb2.RunPromptRequest(
+            session_id=self.session_id,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            max_tokens=int(max_tokens),
+            effective_ctx_size=int(self.effective_ctx_size),
+            sampler=params.to_proto(),
+        )
+        pieces: List[str] = []
+        gen_ids: List[int] = []
+        final_chunk: Optional[pb2.PromptStreamChunk] = None
+
+        for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
+            if chunk.error:
+                raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
+            if not chunk.is_final:
+                if chunk.text_piece:
+                    pieces.append(chunk.text_piece)
+                if chunk.token_id >= 0:
+                    gen_ids.append(int(chunk.token_id))
+                if on_token is not None:
+                    on_token(prompt_idx, int(chunk.token_id), chunk.text_piece)
+            else:
+                final_chunk = chunk
+
+        if final_chunk is None:
+            raise RuntimeError("Worker RunPrompt stream ended without final summary chunk")
+
+        return PromptResult(
+            prompt=prompt,
+            response_text="".join(pieces),
+            generated_token_ids=gen_ids,
+            stop_reason=final_chunk.stop_reason,
+            prompt_tokens=int(final_chunk.prompt_tokens),
+            generated_tokens=int(final_chunk.generated_tokens),
+            prefill_ms=float(final_chunk.prefill_ms),
+            decode_ms=float(final_chunk.decode_ms),
+            prefill_telemetry=[
+                StageTelemetry.from_proto(t) for t in final_chunk.prefill_telemetry
+            ],
+            last_decode_telemetry=[
+                StageTelemetry.from_proto(t)
+                for t in final_chunk.last_decode_telemetry
+            ],
+        )
+
     def run_batch(
         self,
         prompts: Sequence[str],
@@ -362,111 +464,199 @@ class CentralServer:
         sampling: Optional[SamplingParams] = None,
         on_token: Optional[BatchTokenCallback] = None,
     ) -> List[PromptResult]:
-        if not self.assignments:
-            raise RuntimeError("No active pipeline assigned; call assign_pipeline() first")
-
         params = sampling or SamplingParams()
-        stage0_stub = self._get_worker_stub(self.assignments[0].endpoint)
-        results: List[PromptResult] = []
-
-        for idx, prompt in enumerate(prompts):
-            self.reset_session()
-
-            if self.gateway_mode == "server":
-                assert self._gateway is not None
-
-                def forward_fn(pkt: object, step_id: int) -> Tuple[bytes, List[StageTelemetry]]:
-                    msg = packet_to_proto(
-                        pkt,
-                        session_id=self.session_id,
-                        step_id=step_id,
-                        dtype=self._activation_dtype,
-                    )
-                    resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
-                    if not resp.ok:
-                        raise RuntimeError(f"ForwardActivation failed: {resp.error}")
-                    tels = [StageTelemetry.from_proto(t) for t in resp.stage_telemetry]
-                    return bytes(resp.final_hidden_vec), tels
-
-                def gw_on_token(tok_id: int, piece: str) -> None:
-                    if on_token is not None:
-                        on_token(idx, tok_id, piece)
-
-                res = self._gateway.run_prompt(
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    max_tokens=max_tokens,
-                    effective_ctx_size=self.effective_ctx_size,
-                    sampling=params,
-                    forward_fn=forward_fn,
-                    on_token=gw_on_token if on_token is not None else None,
-                )
-                results.append(res)
-            else:
-                req = pb2.RunPromptRequest(
-                    session_id=self.session_id,
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    max_tokens=int(max_tokens),
-                    effective_ctx_size=int(self.effective_ctx_size),
-                    sampler=params.to_proto(),
-                )
-                pieces: List[str] = []
-                gen_ids: List[int] = []
-                final_chunk: Optional[pb2.PromptStreamChunk] = None
-
-                for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
-                    if chunk.error:
-                        raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
-                    if not chunk.is_final:
-                        if chunk.text_piece:
-                            pieces.append(chunk.text_piece)
-                        if chunk.token_id >= 0:
-                            gen_ids.append(int(chunk.token_id))
-                        if on_token is not None:
-                            on_token(idx, int(chunk.token_id), chunk.text_piece)
-                    else:
-                        final_chunk = chunk
-
-                if final_chunk is None:
-                    raise RuntimeError("Worker RunPrompt stream ended without final summary chunk")
-
+        with self._batch_lock:
+            if not self.assignments:
+                raise RuntimeError("No active pipeline assigned; call assign_pipeline() first")
+            results: List[PromptResult] = []
+            for idx, prompt in enumerate(prompts):
                 results.append(
-                    PromptResult(
+                    self._run_single_prompt_locked(
+                        prompt_idx=idx,
                         prompt=prompt,
-                        response_text="".join(pieces),
-                        generated_token_ids=gen_ids,
-                        stop_reason=final_chunk.stop_reason,
-                        prompt_tokens=int(final_chunk.prompt_tokens),
-                        generated_tokens=int(final_chunk.generated_tokens),
-                        prefill_ms=float(final_chunk.prefill_ms),
-                        decode_ms=float(final_chunk.decode_ms),
-                        prefill_telemetry=[
-                            StageTelemetry.from_proto(t) for t in final_chunk.prefill_telemetry
-                        ],
-                        last_decode_telemetry=[
-                            StageTelemetry.from_proto(t)
-                            for t in final_chunk.last_decode_telemetry
-                        ],
+                        system_prompt=system_prompt,
+                        max_tokens=max_tokens,
+                        params=params,
+                        on_token=on_token,
                     )
                 )
+            return results
 
-        return results
+    def handle_get_cluster_status(self) -> pb2.ClusterStatusResponse:
+        workers = self.registry.list_live_workers()
+        stages = list(self.assignments)
+        session_id = self.session_id
+        effective_ctx = self.effective_ctx_size
+
+        worker_msgs = [
+            pb2.RegisteredWorkerInfo(
+                worker_id=w.worker_id,
+                endpoint=w.endpoint,
+                hardware=w.hardware.to_proto(),
+                available_models=w.available_models,
+                active_session_id=w.active_session_id,
+                vram_used_bytes=w.vram_used_bytes,
+            )
+            for w in sorted(workers, key=lambda rec: rec.worker_id)
+        ]
+        stage_msgs = [
+            pb2.StageAssignmentMsg(
+                worker_id=st.worker_id,
+                endpoint=st.endpoint,
+                stage_index=st.stage_index,
+                layer_start=st.layer_start,
+                layer_end=st.layer_end,
+                next_peer_endpoint=st.next_peer_endpoint,
+                is_tail=st.is_tail,
+                enable_gateway=st.enable_gateway,
+                actual_ctx_size=st.actual_ctx_size,
+                n_resident_layers=st.n_resident_layers,
+                n_streamed_layers=st.n_streamed_layers,
+                active_backend=st.active_backend,
+            )
+            for st in stages
+        ]
+        return pb2.ClusterStatusResponse(
+            ok=True,
+            gateway_mode=self.gateway_mode,
+            model_id=self.model_id,
+            session_id=session_id,
+            pipeline_ready=bool(stages),
+            effective_ctx_size=effective_ctx,
+            workers=worker_msgs,
+            stages=stage_msgs,
+        )
+
+    def handle_submit_batch(
+        self, request: pb2.SubmitBatchRequest, context: grpc.ServicerContext
+    ):
+        prompts = list(request.prompts)
+        if not prompts:
+            yield pb2.BatchStreamEvent(
+                prompt_index=-1,
+                token_id=-1,
+                batch_done=True,
+                error="At least one prompt is required",
+            )
+            return
+
+        params = SamplingParams.from_proto(request.sampler if request.HasField("sampler") else None)
+        max_tokens = int(request.max_tokens)
+
+        with self._batch_lock:
+            if not self.assignments:
+                yield pb2.BatchStreamEvent(
+                    prompt_index=-1,
+                    token_id=-1,
+                    batch_done=True,
+                    error="Pipeline is not assigned yet",
+                )
+                return
+
+            event_queue: queue.SimpleQueue[Tuple[str, Any]] = queue.SimpleQueue()
+
+            def run_job() -> None:
+                try:
+                    for idx, prompt in enumerate(prompts):
+
+                        def on_tok(p_idx: int, tid: int, piece: str) -> None:
+                            event_queue.put(("token", (p_idx, prompt, tid, piece)))
+
+                        res = self._run_single_prompt_locked(
+                            prompt_idx=idx,
+                            prompt=prompt,
+                            system_prompt=request.system_prompt,
+                            max_tokens=max_tokens,
+                            params=params,
+                            on_token=on_tok,
+                        )
+                        event_queue.put(("prompt_done", (idx, res)))
+                    event_queue.put(("batch_done", None))
+                except Exception as exc:
+                    event_queue.put(("error", str(exc)))
+
+            job_thread = threading.Thread(
+                target=run_job,
+                name=f"submit-batch-{self.session_id}",
+                daemon=True,
+            )
+            job_thread.start()
+
+            try:
+                while True:
+                    if not context.is_active():
+                        break
+                    try:
+                        kind, payload = event_queue.get(timeout=0.5)
+                    except queue.Empty:
+                        if not job_thread.is_alive():
+                            break
+                        continue
+
+                    if kind == "token":
+                        p_idx, p_text, tid, piece = payload
+                        yield pb2.BatchStreamEvent(
+                            prompt_index=int(p_idx),
+                            prompt=p_text,
+                            token_id=int(tid),
+                            text_piece=piece,
+                        )
+                    elif kind == "prompt_done":
+                        p_idx, res = payload
+                        yield pb2.BatchStreamEvent(
+                            prompt_index=int(p_idx),
+                            prompt=res.prompt,
+                            token_id=-1,
+                            prompt_done=True,
+                            stop_reason=res.stop_reason,
+                            prompt_tokens=res.prompt_tokens,
+                            generated_tokens=res.generated_tokens,
+                            prefill_ms=res.prefill_ms,
+                            decode_ms=res.decode_ms,
+                            prefill_telemetry=[t.to_proto() for t in res.prefill_telemetry],
+                            last_decode_telemetry=[
+                                t.to_proto() for t in res.last_decode_telemetry
+                            ],
+                        )
+                    elif kind == "batch_done":
+                        yield pb2.BatchStreamEvent(
+                            prompt_index=-1,
+                            token_id=-1,
+                            batch_done=True,
+                        )
+                        break
+                    elif kind == "error":
+                        yield pb2.BatchStreamEvent(
+                            prompt_index=-1,
+                            token_id=-1,
+                            batch_done=True,
+                            error=str(payload),
+                        )
+                        break
+            finally:
+                job_thread.join()
 
     def unload_pipeline(self) -> None:
-        if self.assignments:
-            req = pb2.UnloadStageRequest(session_id=self.session_id)
-            for stage in self.assignments:
-                try:
-                    self._get_worker_stub(stage.endpoint).UnloadStage(req, timeout=RESET_TIMEOUT_SEC)
-                except Exception:
-                    pass
-        if self._gateway is not None:
-            self._gateway.close()
-            self._gateway = None
-        self.assignments = []
-        self.session_id = ""
-        self.effective_ctx_size = 0
+        with self._batch_lock:
+            if self.assignments:
+                req = pb2.UnloadStageRequest(session_id=self.session_id)
+                for stage in self.assignments:
+                    try:
+                        self._get_worker_stub(stage.endpoint).UnloadStage(
+                            req, timeout=RESET_TIMEOUT_SEC
+                        )
+                    except Exception:
+                        pass
+            if self._gateway is not None:
+                self._gateway.close()
+                self._gateway = None
+            self.assignments = []
+            self.session_id = ""
+            self.effective_ctx_size = 0
+
+    def wait_for_termination(self) -> None:
+        if self._server is not None:
+            self._server.wait_for_termination()
 
     def stop(self, grace: float = 2.0) -> None:
         try:

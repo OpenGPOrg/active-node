@@ -4,11 +4,12 @@ Distributed active compute mesh and BOINC-style batch inference coordinator buil
 
 ## Architecture Overview
 
-- **BOINC Central Server (`opengp_mesh.server`)**: Registers active volunteer workers, collects hardware profiles (`probe_hardware()`), runs hardware-aware proportional `LayerPlanner` slicing (`[layer_start .. layer_end)`), enforces `min(active_ctx_size)` across all stages, and executes batch prompts sequentially with `ResetSession` between prompts.
+- **BOINC Central Server (`opengp_mesh.server`)**: Exposes `CoordinatorService` (`RegisterWorker`, `Heartbeat`, `GetClusterStatus`, `SubmitBatch`), collects worker hardware profiles (`probe_hardware()`), runs hardware-aware proportional `LayerPlanner` slicing (`[layer_start .. layer_end)`), enforces `min(active_ctx_size)` across all stages, and executes batch jobs sequentially with `ResetSession` between prompts (keeping model weights pinned in memory).
 - **Configurable Gateway (`--gateway-mode server|worker`)**:
   - `server`: The Central Server hosts `Gateway` (`PerceptionPipeline` + `RespondingEngine`, 0 MB VRAM via Host `mmap`), while every worker runs a pure `ReasoningEngine` layer slice.
   - `worker`: Zero-model Central Server holds no GGUF files and delegates `Gateway` execution to Stage 0 (`ActiveWorkerService.RunPrompt` streaming RPC).
 - **Chained Data Plane (`proto/active_mesh.proto`)**: `Gateway -> Stage 0 -> Stage 1 -> ... -> Tail`, with Tail returning only the final hidden vector `H_L[-1]` (`d_model * 4` bytes) back up the call chain.
+- **Order-Independent Workers & Auto-Re-Registration**: Workers can start before or after the Central Server (`--register-timeout 0`, the default) and automatically re-register via their heartbeat loop whenever the Central Server restarts.
 
 ---
 
@@ -37,41 +38,72 @@ cmake --build /home/suriya/Projects/Inference-System/build -j"$(nproc)"
 
 ---
 
-## Local 3-Worker Demo
+## Running the Cluster (3 Ways)
 
-### Option A: Central Server Hosts `Gateway` (`--gateway-mode server`)
-Start 3 active workers in separate terminals:
+First start 3 active workers in separate terminals (start order relative to the server does not matter):
 ```bash
-uv run python main.py worker --worker-id w0 --port 50051 --server 127.0.0.1:50050 --model /path/to/model.gguf
-uv run python main.py worker --worker-id w1 --port 50052 --server 127.0.0.1:50050 --model /path/to/model.gguf
-uv run python main.py worker --worker-id w2 --port 50053 --server 127.0.0.1:50050 --model /path/to/model.gguf
+.venv/bin/python main.py worker --worker-id w0 --port 50051 --server 127.0.0.1:50050 --device cpu --threads 2 --models-dir /home/suriya/Projects/Inference-System/models
+.venv/bin/python main.py worker --worker-id w1 --port 50052 --server 127.0.0.1:50050 --device cpu --threads 2 --models-dir /home/suriya/Projects/Inference-System/models
+.venv/bin/python main.py worker --worker-id w2 --port 50053 --server 127.0.0.1:50050 --device cpu --threads 2 --models-dir /home/suriya/Projects/Inference-System/models
 ```
 
-Start the BOINC Central Server and run a batch:
+### Workflow 1: Persistent BOINC Daemon (`--serve`) + `submit` / `status` (Recommended)
+Keep the Central Server running continuously with weights pinned on all workers and submit as many batch jobs as you want from another terminal:
+
 ```bash
-uv run python main.py server \
+# Terminal 1: Start persistent BOINC daemon (waits indefinitely for min-workers)
+.venv/bin/python main.py server \
+  --host 127.0.0.1 --port 50050 \
   --gateway-mode server \
-  --model /path/to/model.gguf \
+  --model /home/suriya/Projects/Inference-System/models/qwen2-0_5b-instruct-q4_k_m.gguf \
   --min-workers 3 \
-  --prompts "Explain distributed LLM inference in two sentences." \
-  --prompts "What is the capital of France?" \
-  --temp 0 \
-  --repeat-penalty 1.0 \
-  --max-tokens 64
+  --ctx-size 256 \
+  --serve
 ```
 
-### Option B: Zero-Model Central Server (`--gateway-mode worker`)
-With the same 3 workers running, start the Central Server without passing a local GGUF file:
+In a new terminal, check cluster status or submit batch jobs (supports both `--prompts` and `--prompts-file` + `--out results.jsonl`):
 ```bash
-uv run python main.py server \
-  --gateway-mode worker \
-  --model-id model.gguf \
-  --min-workers 3 \
-  --prompts "Explain distributed LLM inference in two sentences." \
-  --temp 0 \
-  --repeat-penalty 1.0 \
-  --max-tokens 64
+# Check registered workers and assigned layer slices
+.venv/bin/python main.py status --server 127.0.0.1:50050
+
+# Submit a batch job (streams tokens live; serialized cleanly via FIFO lock)
+.venv/bin/python main.py submit \
+  --server 127.0.0.1:50050 \
+  --temp 0 --repeat-penalty 1.0 --max-tokens 40 \
+  --prompts "What is the capital of France? Answer concisely." \
+  --prompts "Explain pipeline parallelism in one sentence." \
+  --out batch_results.jsonl
 ```
+
+If you restart `main.py server --serve` (for example to switch `--gateway-mode worker` or swap models), the 3 running worker processes automatically re-register within ~1 second without needing to be restarted.
+
+### Workflow 2: Interactive REPL (`-i` / `--interactive`)
+Run an interactive prompt loop directly on the server terminal while keeping weights pinned across turns (`/status` prints cluster state, `/quit` exits cleanly):
+```bash
+.venv/bin/python main.py server \
+  --host 127.0.0.1 --port 50050 \
+  --gateway-mode server \
+  --model /home/suriya/Projects/Inference-System/models/qwen2-0_5b-instruct-q4_k_m.gguf \
+  --min-workers 3 \
+  --ctx-size 256 \
+  --temp 0 --repeat-penalty 1.0 --max-tokens 64 \
+  -i
+```
+
+### Workflow 3: One-Shot Batch Runner
+Omit `--serve` and `-i` to execute one batch and exit cleanly (ideal for scripts/CI):
+```bash
+.venv/bin/python main.py server \
+  --host 127.0.0.1 --port 50050 \
+  --gateway-mode worker \
+  --model-id qwen2-0_5b-instruct-q4_k_m.gguf \
+  --min-workers 3 \
+  --ctx-size 256 \
+  --temp 0 --repeat-penalty 1.0 --max-tokens 40 \
+  --prompts "Explain distributed LLM inference in two sentences."
+```
+
+*(Note: in `--gateway-mode worker`, the Central Server needs zero local GGUF files and delegates `Gateway` to Stage 0.)*
 
 ---
 
@@ -79,11 +111,11 @@ uv run python main.py server \
 
 Bind workers to `0.0.0.0` and advertise each machine's reachable LAN IP so peers can open direct `ForwardActivation` gRPC channels:
 ```bash
-# Laptop A (Central Server + optional worker)
-uv run python main.py server --host 0.0.0.0 --port 50050 --gateway-mode worker --model-id model.gguf --min-workers 2
+# Laptop A (Central Server daemon)
+.venv/bin/python main.py server --host 0.0.0.0 --port 50050 --gateway-mode worker --model-id model.gguf --min-workers 2 --serve
 
 # Laptop B (Active Compute Worker)
-uv run python main.py worker \
+.venv/bin/python main.py worker \
   --worker-id laptop-b \
   --server 192.168.1.10:50050 \
   --host 0.0.0.0 \

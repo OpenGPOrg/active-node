@@ -82,18 +82,26 @@ class WorkerRegistry:
         self,
         model_id: Optional[str],
         min_workers: int,
-        timeout_sec: float,
+        timeout_sec: Optional[float] = 30.0,
     ) -> List[WorkerRecord]:
-        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        deadline = (
+            None
+            if timeout_sec is None or float(timeout_sec) < 0.0
+            else (time.monotonic() + float(timeout_sec))
+        )
         with self._cond:
             while True:
                 workers = self.list_live_workers(model_id=model_id)
                 if len(workers) >= min_workers:
                     return workers
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise TimeoutError(
-                        f"Timed out waiting for {min_workers} worker(s) with model '{model_id}'; "
-                        f"currently registered={len(workers)}"
-                    )
-                self._cond.wait(timeout=min(remaining, 0.5))
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            f"Timed out waiting for {min_workers} worker(s) with model '{model_id}'; "
+                            f"currently registered={len(workers)}"
+                        )
+                    wait_chunk = min(remaining, 0.5)
+                else:
+                    wait_chunk = 0.5
+                self._cond.wait(timeout=wait_chunk)

@@ -155,6 +155,8 @@ class ActiveWorkerServer:
         self._coord_stub: Optional[pb2_grpc.CoordinatorServiceStub] = None
         self._hb_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SEC
         self._hb_thread: Optional[threading.Thread] = None
+        self._registered: bool = False
+        self._disconnected_logged: bool = False
         self._stop_event = threading.Event()
         self._is_running = False
 
@@ -642,14 +644,18 @@ class ActiveWorkerServer:
 
             worker_thread.join(timeout=2.0)
 
-    def _register_with_coordinator(self, timeout_sec: float = 15.0) -> None:
-        if not self.server_endpoint:
-            return
-        self._coord_channel = grpc.insecure_channel(
-            self.server_endpoint,
-            options=GRPC_CHANNEL_OPTIONS,
-        )
-        self._coord_stub = pb2_grpc.CoordinatorServiceStub(self._coord_channel)
+    def _ensure_coord_stub(self) -> None:
+        if self._coord_stub is None and self.server_endpoint:
+            self._coord_channel = grpc.insecure_channel(
+                self.server_endpoint,
+                options=GRPC_CHANNEL_OPTIONS,
+            )
+            self._coord_stub = pb2_grpc.CoordinatorServiceStub(self._coord_channel)
+
+    def _try_register_once(self) -> Tuple[bool, str]:
+        self._ensure_coord_stub()
+        if self._coord_stub is None:
+            return False, "no server_endpoint configured"
 
         req = pb2.RegisterWorkerRequest(
             worker_id=self.worker_id,
@@ -657,25 +663,37 @@ class ActiveWorkerServer:
             hardware=self.hardware.to_proto(),
             available_models=self.catalog.available_models(),
         )
+        try:
+            resp = self._coord_stub.RegisterWorker(req, timeout=REGISTER_TIMEOUT_SEC)
+            if resp.ok:
+                if resp.heartbeat_interval_sec > 0.0:
+                    self._hb_interval = float(resp.heartbeat_interval_sec)
+                self._registered = True
+                self._disconnected_logged = False
+                logger.info(
+                    "Worker [%s] registered with server %s (endpoint=%s, models=%s)",
+                    self.worker_id,
+                    self.server_endpoint,
+                    self.advertise_endpoint,
+                    self.catalog.available_models(),
+                )
+                return True, ""
+            return False, resp.error or "registration rejected"
+        except Exception as exc:
+            return False, str(exc)
+
+    def _register_with_coordinator(self, timeout_sec: float = 15.0) -> None:
+        if not self.server_endpoint:
+            return
+        self._ensure_coord_stub()
+
         deadline = time.monotonic() + timeout_sec
-        last_err: Optional[Exception] = None
+        last_err = ""
         while not self._stop_event.is_set():
-            try:
-                resp = self._coord_stub.RegisterWorker(req, timeout=REGISTER_TIMEOUT_SEC)
-                if resp.ok:
-                    if resp.heartbeat_interval_sec > 0.0:
-                        self._hb_interval = float(resp.heartbeat_interval_sec)
-                    logger.info(
-                        "Worker [%s] registered with server %s (endpoint=%s, models=%s)",
-                        self.worker_id,
-                        self.server_endpoint,
-                        self.advertise_endpoint,
-                        self.catalog.available_models(),
-                    )
-                    return
-                last_err = RuntimeError(resp.error)
-            except Exception as exc:
-                last_err = exc
+            ok, err = self._try_register_once()
+            if ok:
+                return
+            last_err = err
 
             if time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -685,8 +703,14 @@ class ActiveWorkerServer:
             self._stop_event.wait(0.25)
 
     def _heartbeat_loop(self) -> None:
-        while not self._stop_event.wait(self._hb_interval):
+        while True:
+            wait_sec = min(self._hb_interval, 1.0) if not self._registered else self._hb_interval
+            if self._stop_event.wait(wait_sec):
+                break
             if self._coord_stub is None:
+                continue
+            if not self._registered:
+                self._try_register_once()
                 continue
             try:
                 req = pb2.HeartbeatRequest(
@@ -694,15 +718,37 @@ class ActiveWorkerServer:
                     active_session_id=self._session_id,
                     vram_used_bytes=self._vram_used_bytes,
                 )
-                self._coord_stub.Heartbeat(req, timeout=HEARTBEAT_TIMEOUT_SEC)
+                resp = self._coord_stub.Heartbeat(req, timeout=HEARTBEAT_TIMEOUT_SEC)
+                if not resp.ok:
+                    logger.info(
+                        "Central server does not recognize worker [%s] (%s) — re-registering...",
+                        self.worker_id,
+                        resp.error,
+                    )
+                    self._registered = False
+                    self._try_register_once()
             except Exception as exc:
-                logger.debug("Worker [%s] heartbeat error: %s", self.worker_id, exc)
+                self._registered = False
+                if not self._disconnected_logged:
+                    logger.warning(
+                        "Lost connection to central server %s (%s) — will auto-re-register when available",
+                        self.server_endpoint,
+                        exc,
+                    )
+                    self._disconnected_logged = True
 
-    def start(self, register: bool = True, register_timeout: float = 15.0) -> None:
+    def start(
+        self,
+        register: bool = True,
+        register_timeout: float = 15.0,
+        wait_for_registration: bool = True,
+    ) -> None:
         if self._is_running:
             return
 
         self._stop_event.clear()
+        self._registered = False
+        self._disconnected_logged = False
         self._server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=self.max_workers),
             options=GRPC_SERVER_OPTIONS,
@@ -729,7 +775,17 @@ class ActiveWorkerServer:
         )
 
         if register and self.server_endpoint:
-            self._register_with_coordinator(timeout_sec=register_timeout)
+            self._ensure_coord_stub()
+            if wait_for_registration:
+                self._register_with_coordinator(timeout_sec=register_timeout)
+            else:
+                ok, err = self._try_register_once()
+                if not ok:
+                    logger.info(
+                        "Central server %s not reachable yet (%s) — will auto-register in background",
+                        self.server_endpoint,
+                        err,
+                    )
             self._hb_thread = threading.Thread(
                 target=self._heartbeat_loop,
                 name=f"worker-hb-{self.worker_id}",
@@ -741,6 +797,8 @@ class ActiveWorkerServer:
         if not self._is_running:
             return
         self._is_running = False
+        self._registered = False
+        self._disconnected_logged = False
         self._stop_event.set()
 
         if self._hb_thread is not None and self._hb_thread.is_alive():
