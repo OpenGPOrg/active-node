@@ -7,12 +7,13 @@ Active Worker 0 (--gateway-mode worker).
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from .models import PromptResult, SamplingParams, StageTelemetry
 from .native import load_opengp_native
 
 ForwardFn = Callable[[Any, int], Tuple[bytes, List[StageTelemetry]]]
+RecoverFn = Callable[[int, Any, List[int], Exception], Tuple[bytes, List[StageTelemetry]]]
 TokenCallback = Callable[[int, str], None]
 
 
@@ -79,6 +80,24 @@ class Gateway:
         self._perception = None
         self._model_path = ""
 
+    def build_h0_packet(self, token_ids: Sequence[int]) -> Any:
+        """Re-embed an explicit sequence of token IDs into a batched H_0 ActivationPacket."""
+        if not self.is_initialized:
+            raise RuntimeError("Gateway is not initialized")
+        tokens = [int(t) for t in token_ids]
+        if not tokens:
+            raise ValueError("token_ids cannot be empty for build_h0_packet")
+        chunks = [self._perception.embed_token_bytes(tid) for tid in tokens]
+        return self._native.ActivationPacket.from_bytes(
+            data=b"".join(chunks),
+            pos_ids=list(range(len(tokens))),
+            n_tokens=len(tokens),
+            d_model=int(self._perception.d_model),
+            next_layer=0,
+            final_norm_applied=False,
+            is_f16=False,
+        )
+
     def run_prompt(
         self,
         prompt: str,
@@ -88,6 +107,10 @@ class Gateway:
         sampling: Optional[SamplingParams] = None,
         forward_fn: Optional[ForwardFn] = None,
         on_token: Optional[TokenCallback] = None,
+        recover_fn: Optional[RecoverFn] = None,
+        resume_generated_token_ids: Optional[Sequence[int]] = None,
+        resume_h_last: Optional[bytes] = None,
+        on_prompt_tokens: Optional[Callable[[int], None]] = None,
     ) -> PromptResult:
         if not self.is_initialized:
             raise RuntimeError("Gateway is not initialized")
@@ -105,21 +128,62 @@ class Gateway:
             raise RuntimeError(
                 f"Prompt length ({p_out.n_tokens} tokens) exceeds effective_ctx_size ({effective_ctx_size})"
             )
+        if on_prompt_tokens is not None:
+            on_prompt_tokens(int(p_out.n_tokens))
+
+        def _call_forward(
+            pkt: Any,
+            step_id: int,
+            target_tokens: Sequence[int],
+        ) -> Tuple[bytes, List[StageTelemetry]]:
+            try:
+                return forward_fn(pkt, step_id)
+            except Exception as exc:
+                if recover_fn is None:
+                    raise
+                return recover_fn(step_id, pkt, [int(t) for t in target_tokens], exc)
 
         t_prefill_start = time.perf_counter()
-        h_last_bytes, prefill_telemetry = forward_fn(p_out.to_activation_packet(), 0)
-        prefill_ms = (time.perf_counter() - t_prefill_start) * 1000.0
-
-        recent_tokens: List[int] = [int(t) for t in p_out.token_ids]
-        generated_token_ids: List[int] = []
-        pieces: List[str] = []
-        n_past = int(p_out.n_tokens)
-
-        t_decode_start = time.perf_counter()
-        stop_reason = "max_tokens"
+        prompt_tokens_list = [int(t) for t in p_out.token_ids]
+        prefill_telemetry: List[StageTelemetry] = []
         last_decode_telemetry: List[StageTelemetry] = []
 
-        step = 0
+        if resume_generated_token_ids:
+            resumed = [int(t) for t in resume_generated_token_ids]
+            # Silently replay UTF-8 detokenizer buffer so partial multi-byte chars stay aligned
+            for tid in resumed:
+                self._responding.decode_token(tid)
+            recent_tokens = prompt_tokens_list + resumed
+            generated_token_ids = list(resumed)
+            n_past = len(recent_tokens)
+            step = len(generated_token_ids)
+
+            if resume_h_last:
+                h_last_bytes = bytes(resume_h_last)
+            else:
+                if n_past > effective_ctx_size:
+                    raise RuntimeError(
+                        f"Resumed token count ({n_past}) exceeds effective_ctx_size ({effective_ctx_size})"
+                    )
+                full_h0 = self.build_h0_packet(recent_tokens)
+                h_last_bytes, prefill_telemetry = _call_forward(full_h0, step, recent_tokens)
+        else:
+            recent_tokens = list(prompt_tokens_list)
+            generated_token_ids = []
+            n_past = int(p_out.n_tokens)
+            step = 0
+            h_last_bytes, prefill_telemetry = _call_forward(
+                p_out.to_activation_packet(),
+                0,
+                recent_tokens,
+            )
+
+        prefill_ms = (time.perf_counter() - t_prefill_start) * 1000.0
+
+        t_decode_start = time.perf_counter()
+        pieces: List[str] = []
+        stop_reason = "max_tokens"
+
         while max_tokens == 0 or step < max_tokens:
             next_id = int(self._responding.sample_next_bytes(h_last_bytes, recent_tokens))
             if self._responding.is_stop_token(next_id):
@@ -142,7 +206,7 @@ class Gateway:
                 break
 
             step_pkt = self._perception.embed_token_packet(next_id, n_past)
-            h_last_bytes, last_decode_telemetry = forward_fn(step_pkt, step + 1)
+            h_last_bytes, last_decode_telemetry = _call_forward(step_pkt, step + 1, recent_tokens)
             n_past += 1
             step += 1
 

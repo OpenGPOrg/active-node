@@ -19,12 +19,18 @@ if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
 from opengp_mesh.common.config import (
+    DEFAULT_CHECKPOINT_DTYPE,
+    DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_FAILOVER_WAIT_SEC,
+    DEFAULT_RS_K,
+    DEFAULT_RS_M,
     DEFAULT_SERVER_PORT,
     DEFAULT_WORKER_PORT,
     GRPC_CHANNEL_OPTIONS,
     INSPECT_TIMEOUT_SEC,
 )
 from opengp_mesh.common.models import PromptResult, SamplingParams, StageTelemetry
+from opengp_mesh.common.passive_store import PassiveStorageConfig
 from opengp_mesh.proto import active_mesh_pb2 as pb2
 from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
@@ -122,12 +128,22 @@ def _print_prompt_stats(idx: int, res: PromptResult) -> None:
 
 
 def _print_cluster_status(status: pb2.ClusterStatusResponse) -> None:
+    passive = status.passive_storage
+    passive_str = (
+        f"ON(k={passive.rs_k},m={passive.rs_m},interval={passive.checkpoint_interval},"
+        f"dtype={passive.checkpoint_dtype},seeds={list(passive.seed_endpoints)})"
+        if status.HasField("passive_storage") and passive.enabled
+        else "OFF"
+    )
     print(
         f"Cluster Status: gateway_mode={status.gateway_mode} | model_id={status.model_id} "
         f"| pipeline_ready={status.pipeline_ready} | session={status.session_id or '<none>'} "
-        f"| effective_ctx={status.effective_ctx_size}"
+        f"| effective_ctx={status.effective_ctx_size} | passive={passive_str} "
+        f"| failover={status.failover_policy or 'off'} (wait={status.failover_wait_sec:.1f}s)"
     )
-    print(f"Live Workers ({len(status.workers)}):")
+    active_ids = {st.worker_id for st in status.stages}
+    standby_count = sum(1 for w in status.workers if w.worker_id not in active_ids) if status.stages else 0
+    print(f"Live Workers ({len(status.workers)}, standby={standby_count}):")
     for w in status.workers:
         print(
             f"  - {w.worker_id} ({w.endpoint}) | {w.hardware.device_name} "
@@ -263,6 +279,22 @@ def _run_server(args: argparse.Namespace) -> int:
     else:
         wait_timeout = 60.0
 
+    seeds: List[str] = []
+    for raw in args.passive_seeds or []:
+        for part in str(raw).split(","):
+            ep = part.strip()
+            if ep:
+                seeds.append(ep)
+
+    passive_cfg = PassiveStorageConfig(
+        enabled=bool(seeds),
+        seed_endpoints=seeds,
+        rs_k=int(args.rs_k),
+        rs_m=int(args.rs_m),
+        checkpoint_interval=int(args.checkpoint_interval),
+        checkpoint_dtype=str(args.checkpoint_dtype),
+    )
+
     server = CentralServer(
         host=args.host,
         port=args.port,
@@ -270,11 +302,15 @@ def _run_server(args: argparse.Namespace) -> int:
         model_path=args.model,
         model_id=args.model_id,
         lm_head_device=args.lm_head,
+        passive_config=passive_cfg,
+        failover_policy=args.failover_policy,
+        failover_wait_sec=float(args.failover_wait_sec),
     )
     server.start()
     print(
         f"CentralServer listening at {server.host}:{server.port} "
-        f"| gateway_mode={server.gateway_mode} | model_id={server.model_id}"
+        f"| gateway_mode={server.gateway_mode} | model_id={server.model_id} "
+        f"| passive={'ON' if passive_cfg.enabled else 'OFF'} | failover={server.failover_policy}"
     )
     print(f"Waiting for at least {args.min_workers} active worker(s)...")
 
@@ -288,6 +324,7 @@ def _run_server(args: argparse.Namespace) -> int:
             activation_dtype=args.dtype,
             vram_utilization=args.vram_util,
             gateway_worker_id=args.gateway_worker,
+            max_active_workers=(args.max_active_workers or None),
         )
         _print_assignments(server)
 
@@ -507,6 +544,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--lm-head", choices=["cpu", "auto", "gpu"], default="cpu", help="LM Head placement")
     sp.add_argument("--vram-util", type=float, default=0.80, help="VRAM utilization fraction")
     sp.add_argument("--gateway-worker", default=None, help="Explicit worker_id for Gateway in worker mode")
+    sp.add_argument(
+        "--passive-seeds",
+        action="append",
+        default=None,
+        help="Passive storage seed endpoint(s) host:port (repeatable or comma-separated); omit to run without passive storage (default: OFF)",
+    )
+    sp.add_argument("--rs-k", type=int, default=DEFAULT_RS_K, help="Reed-Solomon data shards k (default: 4)")
+    sp.add_argument("--rs-m", type=int, default=DEFAULT_RS_M, help="Reed-Solomon parity shards m (default: 2)")
+    sp.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=DEFAULT_CHECKPOINT_INTERVAL,
+        help="Tokens batched per decode checkpoint upload (default: 16)",
+    )
+    sp.add_argument(
+        "--checkpoint-dtype",
+        choices=["f32", "f16"],
+        default=DEFAULT_CHECKPOINT_DTYPE,
+        help="Activation precision stored in passive checkpoints (default: f32)",
+    )
+    sp.add_argument(
+        "--failover-policy",
+        choices=["auto", "standby", "rejoin", "reslice", "off"],
+        default=None,
+        help="Mid-prompt failover policy (default: 'auto' when --passive-seeds is set, else 'off')",
+    )
+    sp.add_argument(
+        "--failover-wait-sec",
+        type=float,
+        default=DEFAULT_FAILOVER_WAIT_SEC,
+        help="Seconds to wait for a crashed worker to rejoin before re-slicing (default: 5.0)",
+    )
+    sp.add_argument(
+        "--max-active-workers",
+        type=int,
+        default=0,
+        help="Max workers placed in active pipeline (0 = use all; extra workers remain hot standbys)",
+    )
     _add_sampling_args(sp)
 
     # submit subcommand

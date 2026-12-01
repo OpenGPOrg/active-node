@@ -11,6 +11,7 @@ Distributed active compute mesh and BOINC-style batch inference coordinator buil
 - **Chained Data Plane (`proto/active_mesh.proto`)**: `Gateway -> Stage 0 -> Stage 1 -> ... -> Tail`, with Tail returning only the final hidden vector `H_L[-1]` (`d_model * 4` bytes) back up the call chain.
 - **Order-Independent Workers & Auto-Re-Registration**: Workers can start before or after the Central Server (`--register-timeout 0`, the default) and automatically re-register via their heartbeat loop whenever the Central Server restarts.
 - **Automatic Stage Re-Hydration on Worker Rejoin**: If an active worker drops/crashes after a pipeline has been assigned and later rejoins (with the same `worker_id`), the Central Server automatically re-assigns its `[layer_start .. layer_end)` slice without reloading healthy peers, and upstream peers transparently refresh stale gRPC channels on reconnect.
+- **Optional Reed-Solomon Passive Checkpointing & Mid-Prompt Failover (M4)**: Disabled by default (`passive=OFF`, zero `rs_p2p`/`zfec` imports). When enabled via `--passive-seeds`, stages asynchronously offload boundary hidden activations (`H_L`) — never KV caches — to `reed-solomon` (`rs_p2p`), allowing mid-prompt crash recovery via `Standby -> Wait (--failover-wait-sec) -> Dynamic Re-Slicing` and a 3-level activation fallback ladder if passive shards are missing or corrupted.
 
 ---
 
@@ -105,6 +106,48 @@ Omit `--serve` and `-i` to execute one batch and exit cleanly (ideal for scripts
 ```
 
 *(Note: in `--gateway-mode worker`, the Central Server needs zero local GGUF files and delegates `Gateway` to Stage 0.)*
+
+---
+
+## Optional Passive Checkpointing & Mid-Prompt Failover (M4)
+
+Active compute pipelines run **without passive storage by default** (`passive=OFF`, lazy-loading `rs_p2p` and `zfec` only when `--passive-seeds` is provided).
+
+### 1. Prerequisite (`zfec` + `rs_p2p`)
+`rs_p2p` is discovered automatically via `RS_P2P_DIR` or the sibling `../reed-solomon/src` directory. Install `zfec` in the virtual environment when using passive checkpointing:
+```bash
+uv pip install --python /home/suriya/Projects/opengp-active-node/.venv/bin/python zfec
+```
+
+### 2. Enabling Passive Checkpointing on Central Server
+Boot your passive storage cluster (`reed-solomon`), then pass `--passive-seeds` to `main.py server`:
+```bash
+.venv/bin/python main.py server \
+  --host 127.0.0.1 --port 50050 \
+  --gateway-mode server \
+  --model /home/suriya/Projects/Inference-System/models/qwen2-0_5b-instruct-q4_k_m.gguf \
+  --min-workers 3 \
+  --max-active-workers 3 \
+  --passive-seeds 127.0.0.1:7001 --passive-seeds 127.0.0.1:7002 \
+  --rs-k 4 --rs-m 2 \
+  --checkpoint-interval 16 \
+  --checkpoint-dtype f32 \
+  --failover-policy auto \
+  --failover-wait-sec 5.0 \
+  --serve
+```
+*(Pass `--max-active-workers 3` with 4 workers running to keep the 4th worker as an idle hot standby.)*
+
+### 3. Failover Cascade & Missing/Corrupt Checkpoint Fallback
+When an active worker dies mid-prompt, the Central Server logs each recovery phase clearly:
+1. **Topology repair (`--failover-policy auto`)**:
+   - **Standby replacement**: assigns an idle hot standby to the exact dead `[layer_start .. layer_end)` slice.
+   - **Wait for rejoin**: waits up to `--failover-wait-sec` seconds (default `5.0s`) for the crashed worker to restart and re-register.
+   - **Dynamic re-slicing**: keeps healthy prefix stages hot in memory and re-slices remaining layers across surviving workers via `LayerPlanner.plan_range()`.
+2. **3-Level Activation Recovery Ladder** (handles missing or corrupted passive checkpoints):
+   - **Level 1**: Flushes upstream `stages[f - 1]` and restores `stages[f]` directly from boundary `H_{L_f}` in `rs_p2p` (validating SHA-256 shards, `session_id`, `layer_index`, contiguous token spans, byte lengths, and finite floats).
+   - **Level 2**: If `H_{L_f}` is missing/corrupted, walks upstream to earlier passive boundaries `H_{L_k}` (`0 < k < f`).
+   - **Level 3 (Guaranteed Fallback)**: If passive checkpoints are unrecoverable (or `Stage 0` failed / passive is `OFF`), resets active stages and rebuilds KV caches in one batched `H_0` prefill pass from `Gateway`.
 
 ---
 

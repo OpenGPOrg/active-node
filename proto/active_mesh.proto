@@ -29,6 +29,12 @@ service ActiveWorkerService {
 
   // Delegated Gateway prompt execution in --gateway-mode worker
   rpc RunPrompt(RunPromptRequest) returns (stream PromptStreamChunk);
+
+  // M4 Checkpoint & Recovery RPCs
+  rpc GetStageState(StageStateRequest) returns (StageStateResponse);
+  rpc FlushCheckpoint(FlushCheckpointRequest) returns (FlushCheckpointResponse);
+  rpc RestoreStage(RestoreStageRequest) returns (RestoreStageResponse);
+  rpc UpdateNextPeer(UpdateNextPeerRequest) returns (SimpleStatus);
 }
 
 message HardwareProfileMsg {
@@ -100,19 +106,29 @@ message InspectModelResponse {
   repeated bool   layer_is_ssm                          = 26;
 }
 
+message PassiveStorageConfigMsg {
+  bool            enabled             = 1;
+  repeated string seed_endpoints      = 2;
+  int32           rs_k                = 3;
+  int32           rs_m                = 4;
+  int32           checkpoint_interval = 5;
+  string          checkpoint_dtype    = 6; // "f32" or "f16"
+}
+
 message AssignStageRequest {
-  string session_id         = 1;
-  string model_id           = 2;
-  int32  layer_start        = 3;
-  int32  layer_end          = 4;
-  int32  ctx_size           = 5;
-  string next_peer_endpoint = 6;  // Empty if Tail
-  bool   is_tail            = 7;
-  string kv_precision       = 8;  // "f16" or "f32"
-  bool   enable_gateway     = 9;  // True only on Stage 0 in --gateway-mode worker
-  string lm_head_device     = 10; // "cpu", "auto", or "gpu"
-  string activation_dtype   = 11; // "f32" or "f16"
-  float  vram_utilization   = 12; // 0.10 .. 0.95 (0 uses engine default 0.80)
+  string                  session_id         = 1;
+  string                  model_id           = 2;
+  int32                   layer_start        = 3;
+  int32                   layer_end          = 4;
+  int32                   ctx_size           = 5;
+  string                  next_peer_endpoint = 6;  // Empty if Tail
+  bool                    is_tail            = 7;
+  string                  kv_precision       = 8;  // "f16" or "f32"
+  bool                    enable_gateway     = 9;  // True only on Stage 0 in --gateway-mode worker
+  string                  lm_head_device     = 10; // "cpu", "auto", or "gpu"
+  string                  activation_dtype   = 11; // "f32" or "f16"
+  float                   vram_utilization   = 12; // 0.10 .. 0.95 (0 uses engine default 0.80)
+  PassiveStorageConfigMsg passive_storage    = 13;
 }
 
 message AssignStageResponse {
@@ -170,6 +186,74 @@ message SimpleStatus {
   string error = 2;
 }
 
+message StageStateRequest {
+  string session_id = 1;
+}
+
+message StageStateResponse {
+  bool            ok                    = 1;
+  string          error                 = 2;
+  string          session_id            = 3;
+  int32           layer_start           = 4;
+  int32           layer_end             = 5;
+  bool            is_tail               = 6;
+  int32           n_past                = 7;
+  int32           last_step_id          = 8;
+  bytes           cached_tail_vec       = 9;  // Tail's [d_model * 4] FP32 bytes
+  int32           d_model               = 10;
+  bool            passive_enabled       = 11;
+  repeated string committed_checkpoints = 12;
+  int32           unflushed_tokens      = 13;
+}
+
+message FlushCheckpointRequest {
+  string session_id = 1;
+}
+
+message FlushCheckpointResponse {
+  bool            ok                     = 1;
+  string          error                  = 2;
+  repeated string checkpoint_ids         = 3;  // Committed rs_p2p segments covering [0..passive_covered_tokens)
+  int32           passive_covered_tokens = 4;
+  int32           n_past                 = 5;
+  int32           layer_end              = 6;
+  int32           d_model                = 7;
+  bool            complete_on_passive    = 8;
+  bytes           tail_hidden_states     = 9;  // Unflushed in-RAM tail [passive_covered_tokens..n_past)
+  string          tail_dtype             = 10; // "f32" or "f16"
+  repeated int32  tail_pos_ids           = 11;
+}
+
+message RestoreStageRequest {
+  string          session_id           = 1;
+  repeated string checkpoint_ids       = 2;  // Pull from rs_p2p when non-empty
+  bytes           raw_hidden_states    = 3;  // Optional tail bytes or direct H_0 bytes
+  string          raw_dtype            = 4;  // "f32" or "f16"
+  repeated int32  raw_pos_ids          = 5;
+  int32           expected_n_tokens    = 6;
+  int32           expected_d_model     = 7;
+  int32           expected_layer_start = 8;
+  int32           step_id              = 9;
+  bool            propagate_downstream = 10; // Forward full out_pkt [0..T-1] downstream
+}
+
+message RestoreStageResponse {
+  bool                       ok               = 1;
+  string                     error            = 2;
+  string                     error_code       = 3; // "", "CHECKPOINT_MISSING", "CHECKPOINT_CORRUPT", "ENGINE_ERROR"
+  int32                      n_past           = 4;
+  bytes                      last_output_row  = 5; // [1 * d_model] FP32 bytes
+  int32                      d_model          = 6;
+  bytes                      final_hidden_vec = 7; // Populated if is_tail OR propagate_downstream
+  repeated StageTelemetryMsg stage_telemetry  = 8;
+}
+
+message UpdateNextPeerRequest {
+  string session_id         = 1;
+  string next_peer_endpoint = 2;
+  bool   is_tail            = 3;
+}
+
 message SamplerConfigMsg {
   float  temperature    = 1;
   int32  top_k          = 2;
@@ -181,12 +265,14 @@ message SamplerConfigMsg {
 }
 
 message RunPromptRequest {
-  string           session_id         = 1;
-  string           prompt             = 2;
-  string           system_prompt      = 3;
-  int32            max_tokens         = 4;
-  int32            effective_ctx_size = 5;
-  SamplerConfigMsg sampler            = 6;
+  string           session_id                 = 1;
+  string           prompt                     = 2;
+  string           system_prompt              = 3;
+  int32            max_tokens                 = 4;
+  int32            effective_ctx_size         = 5;
+  SamplerConfigMsg sampler                    = 6;
+  repeated int32   resume_generated_token_ids = 7;
+  bytes            resume_h_last              = 8; // Optional [d_model * 4] FP32 when pipeline already at n_past = P0 + len(resume)
 }
 
 message PromptStreamChunk {
@@ -238,6 +324,9 @@ message ClusterStatusResponse {
   int32                         effective_ctx_size = 6;
   repeated RegisteredWorkerInfo workers            = 7;
   repeated StageAssignmentMsg   stages             = 8;
+  PassiveStorageConfigMsg       passive_storage    = 9;
+  string                        failover_policy    = 10;
+  double                        failover_wait_sec  = 11;
 }
 
 message SubmitBatchRequest {

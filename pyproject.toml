@@ -8,6 +8,7 @@ dependencies = [
     "grpcio>=1.85.4",
     "grpcio-tools>=1.85.4",
     "protobuf>=7.36.2",
+    "zfec>=1.6.0.0",
 ]
 
 [tool.pytest.ini_options]

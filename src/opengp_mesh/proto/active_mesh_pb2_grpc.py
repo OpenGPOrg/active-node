@@ -269,6 +269,26 @@ class ActiveWorkerServiceStub:
                 request_serializer=active__mesh__pb2.RunPromptRequest.SerializeToString,
                 response_deserializer=active__mesh__pb2.PromptStreamChunk.FromString,
                 _registered_method=True)
+        self.GetStageState = channel.unary_unary(
+                '/opengp.mesh.ActiveWorkerService/GetStageState',
+                request_serializer=active__mesh__pb2.StageStateRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.StageStateResponse.FromString,
+                _registered_method=True)
+        self.FlushCheckpoint = channel.unary_unary(
+                '/opengp.mesh.ActiveWorkerService/FlushCheckpoint',
+                request_serializer=active__mesh__pb2.FlushCheckpointRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.FlushCheckpointResponse.FromString,
+                _registered_method=True)
+        self.RestoreStage = channel.unary_unary(
+                '/opengp.mesh.ActiveWorkerService/RestoreStage',
+                request_serializer=active__mesh__pb2.RestoreStageRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.RestoreStageResponse.FromString,
+                _registered_method=True)
+        self.UpdateNextPeer = channel.unary_unary(
+                '/opengp.mesh.ActiveWorkerService/UpdateNextPeer',
+                request_serializer=active__mesh__pb2.UpdateNextPeerRequest.SerializeToString,
+                response_deserializer=active__mesh__pb2.SimpleStatus.FromString,
+                _registered_method=True)
 
 
 class ActiveWorkerServiceServicer:
@@ -317,6 +337,31 @@ class ActiveWorkerServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetStageState(self, request, context):
+        """M4 Checkpoint & Recovery RPCs
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FlushCheckpoint(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RestoreStage(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpdateNextPeer(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ActiveWorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -349,6 +394,26 @@ def add_ActiveWorkerServiceServicer_to_server(servicer, server):
                     servicer.RunPrompt,
                     request_deserializer=active__mesh__pb2.RunPromptRequest.FromString,
                     response_serializer=active__mesh__pb2.PromptStreamChunk.SerializeToString,
+            ),
+            'GetStageState': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetStageState,
+                    request_deserializer=active__mesh__pb2.StageStateRequest.FromString,
+                    response_serializer=active__mesh__pb2.StageStateResponse.SerializeToString,
+            ),
+            'FlushCheckpoint': grpc.unary_unary_rpc_method_handler(
+                    servicer.FlushCheckpoint,
+                    request_deserializer=active__mesh__pb2.FlushCheckpointRequest.FromString,
+                    response_serializer=active__mesh__pb2.FlushCheckpointResponse.SerializeToString,
+            ),
+            'RestoreStage': grpc.unary_unary_rpc_method_handler(
+                    servicer.RestoreStage,
+                    request_deserializer=active__mesh__pb2.RestoreStageRequest.FromString,
+                    response_serializer=active__mesh__pb2.RestoreStageResponse.SerializeToString,
+            ),
+            'UpdateNextPeer': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateNextPeer,
+                    request_deserializer=active__mesh__pb2.UpdateNextPeerRequest.FromString,
+                    response_serializer=active__mesh__pb2.SimpleStatus.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -514,6 +579,114 @@ class ActiveWorkerService:
             '/opengp.mesh.ActiveWorkerService/RunPrompt',
             active__mesh__pb2.RunPromptRequest.SerializeToString,
             active__mesh__pb2.PromptStreamChunk.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetStageState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/opengp.mesh.ActiveWorkerService/GetStageState',
+            active__mesh__pb2.StageStateRequest.SerializeToString,
+            active__mesh__pb2.StageStateResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FlushCheckpoint(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/opengp.mesh.ActiveWorkerService/FlushCheckpoint',
+            active__mesh__pb2.FlushCheckpointRequest.SerializeToString,
+            active__mesh__pb2.FlushCheckpointResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RestoreStage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/opengp.mesh.ActiveWorkerService/RestoreStage',
+            active__mesh__pb2.RestoreStageRequest.SerializeToString,
+            active__mesh__pb2.RestoreStageResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateNextPeer(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/opengp.mesh.ActiveWorkerService/UpdateNextPeer',
+            active__mesh__pb2.UpdateNextPeerRequest.SerializeToString,
+            active__mesh__pb2.SimpleStatus.FromString,
             options,
             channel_credentials,
             insecure,

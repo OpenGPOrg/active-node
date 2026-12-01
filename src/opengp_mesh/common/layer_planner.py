@@ -81,10 +81,13 @@ class LayerPlanner:
         )
 
     @classmethod
-    def plan(
+    def plan_range(
         cls,
         model: ModelInfo,
         workers: List[WorkerRecord],
+        layer_start: int = 0,
+        layer_end: Optional[int] = None,
+        stage_index_offset: int = 0,
         ctx_size: int = 512,
         kv_precision: str = "f16",
         vram_utilization: float = 0.80,
@@ -100,12 +103,29 @@ class LayerPlanner:
         if gateway_mode not in ("server", "worker"):
             raise ValueError(f"Unsupported gateway_mode '{gateway_mode}'")
 
+        start = int(layer_start)
+        target_end = model.n_layers if layer_end is None else int(layer_end)
+        if start < 0 or start >= target_end or target_end > model.n_layers:
+            raise ValueError(
+                f"Invalid layer range [{start}, {target_end}) for model with n_layers={model.n_layers}"
+            )
+        span = target_end - start
+
+        if len(model.layer_weight_bytes) >= target_end:
+            slice_total = sum(model.layer_weight_bytes[start:target_end])
+        else:
+            slice_total = 0
         total_layer_bytes = model.total_layer_weight_bytes
         if total_layer_bytes <= 0 and model.layer_weight_bytes:
             total_layer_bytes = sum(model.layer_weight_bytes)
-        avg_layer_bytes = (
-            float(total_layer_bytes) / float(model.n_layers) if total_layer_bytes > 0 else 1.0
-        )
+
+        if slice_total > 0:
+            avg_layer_bytes = float(slice_total) / float(span)
+        elif total_layer_bytes > 0:
+            avg_layer_bytes = float(total_layer_bytes) / float(model.n_layers)
+        else:
+            avg_layer_bytes = 1.0
+
         kv_per_tok = (
             model.kv_bytes_per_token_per_attn_layer_f32
             if kv_precision.lower() == "f32"
@@ -113,11 +133,11 @@ class LayerPlanner:
         )
         layer_cost_bytes = max(1.0, avg_layer_bytes + float(ctx_size) * float(kv_per_tok))
 
-        if gateway_mode == "worker" and gateway_worker_id is not None:
-            if not any(w.worker_id == gateway_worker_id for w in workers):
-                raise ValueError(
-                    f"Specified gateway_worker_id '{gateway_worker_id}' is not among eligible workers"
-                )
+        place_gateway_first = gateway_mode == "worker" and start == 0 and gateway_worker_id is not None
+        if place_gateway_first and not any(w.worker_id == gateway_worker_id for w in workers):
+            raise ValueError(
+                f"Specified gateway_worker_id '{gateway_worker_id}' is not among eligible workers"
+            )
 
         # Pass 1: find maximum GPU capacity score for mixed GPU + CPU calibration
         has_any_gpu = any(w.hardware.is_gpu and w.hardware.free_vram_bytes > 0 for w in workers)
@@ -146,18 +166,18 @@ class LayerPlanner:
         )
 
         # In worker-gateway mode, place gateway worker at Stage 0
-        if gateway_mode == "worker" and gateway_worker_id is not None:
+        if place_gateway_first:
             gw_idx = next(i for i, c in enumerate(scored) if c.worker.worker_id == gateway_worker_id)
             gw_item = scored.pop(gw_idx)
             scored.insert(0, gw_item)
 
-        # Never assign 0-layer empty slices when workers outnumber layers
-        if len(scored) > model.n_layers:
-            scored = scored[: model.n_layers]
+        # Never assign 0-layer empty slices when workers outnumber layers in the target span
+        if len(scored) > span:
+            scored = scored[:span]
 
         k = len(scored)
         counts = [1] * k
-        remaining = model.n_layers - k
+        remaining = span - k
 
         if remaining > 0:
             total_weight = sum(c.weight_score for c in scored)
@@ -211,28 +231,52 @@ class LayerPlanner:
                 changed = True
                 break
 
-        assert sum(counts) == model.n_layers, f"Layer count mismatch: {sum(counts)} != {model.n_layers}"
+        assert sum(counts) == span, f"Layer count mismatch: {sum(counts)} != {span}"
         assert all(c >= 1 for c in counts), f"Empty stage assigned: {counts}"
 
         assignments: List[StageAssignment] = []
-        cursor = 0
+        cursor = start
         for idx, cap in enumerate(scored):
-            layer_start = cursor
-            layer_end = cursor + counts[idx]
-            cursor = layer_end
-            is_tail = idx == (k - 1)
-            next_endpoint = "" if is_tail else scored[idx + 1].worker.endpoint
+            s_start = cursor
+            s_end = cursor + counts[idx]
+            cursor = s_end
+            is_tail = idx == (k - 1) and target_end == model.n_layers
+            next_endpoint = "" if idx == (k - 1) else scored[idx + 1].worker.endpoint
             assignments.append(
                 StageAssignment(
                     worker_id=cap.worker.worker_id,
                     endpoint=cap.worker.endpoint,
-                    stage_index=idx,
-                    layer_start=layer_start,
-                    layer_end=layer_end,
+                    stage_index=int(stage_index_offset) + idx,
+                    layer_start=s_start,
+                    layer_end=s_end,
                     next_peer_endpoint=next_endpoint,
                     is_tail=is_tail,
-                    enable_gateway=(gateway_mode == "worker" and idx == 0),
+                    enable_gateway=(gateway_mode == "worker" and start == 0 and idx == 0),
                     estimated_resident_bytes=int(counts[idx] * cap.estimated_layer_bytes),
                 )
             )
         return assignments
+
+    @classmethod
+    def plan(
+        cls,
+        model: ModelInfo,
+        workers: List[WorkerRecord],
+        ctx_size: int = 512,
+        kv_precision: str = "f16",
+        vram_utilization: float = 0.80,
+        gateway_mode: str = "server",
+        gateway_worker_id: Optional[str] = None,
+    ) -> List[StageAssignment]:
+        return cls.plan_range(
+            model=model,
+            workers=workers,
+            layer_start=0,
+            layer_end=model.n_layers,
+            stage_index_offset=0,
+            ctx_size=ctx_size,
+            kv_precision=kv_precision,
+            vram_utilization=vram_utilization,
+            gateway_mode=gateway_mode,
+            gateway_worker_id=gateway_worker_id,
+        )

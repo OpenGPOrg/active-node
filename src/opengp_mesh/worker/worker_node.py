@@ -18,6 +18,7 @@ from ..common.config import (
     ASSIGN_TIMEOUT_SEC,
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_WORKER_PORT,
+    FLUSH_TIMEOUT_SEC,
     FORWARD_TIMEOUT_SEC,
     GRPC_CHANNEL_OPTIONS,
     GRPC_SERVER_OPTIONS,
@@ -28,6 +29,14 @@ from ..common.config import (
 from ..common.gateway import Gateway
 from ..common.models import HardwareInfo, ModelInfo, SamplingParams, StageTelemetry
 from ..common.native import load_opengp_native
+from ..common.passive_store import (
+    CheckpointCorruptError,
+    CheckpointManager,
+    CheckpointMissingError,
+    PassiveStorageConfig,
+    f16_bytes_to_f32_bytes,
+    validate_raw_hidden_bytes,
+)
 from ..proto import active_mesh_pb2 as pb2
 from ..proto import active_mesh_pb2_grpc as pb2_grpc
 from .model_catalog import ModelCatalog
@@ -88,6 +97,26 @@ class _ActiveWorkerServicer(pb2_grpc.ActiveWorkerServiceServicer):
 
     def RunPrompt(self, request: pb2.RunPromptRequest, context: grpc.ServicerContext):
         yield from self._owner.handle_run_prompt(request, context)
+
+    def GetStageState(
+        self, request: pb2.StageStateRequest, context: grpc.ServicerContext
+    ) -> pb2.StageStateResponse:
+        return self._owner.handle_get_stage_state(request)
+
+    def FlushCheckpoint(
+        self, request: pb2.FlushCheckpointRequest, context: grpc.ServicerContext
+    ) -> pb2.FlushCheckpointResponse:
+        return self._owner.handle_flush_checkpoint(request)
+
+    def RestoreStage(
+        self, request: pb2.RestoreStageRequest, context: grpc.ServicerContext
+    ) -> pb2.RestoreStageResponse:
+        return self._owner.handle_restore_stage(request)
+
+    def UpdateNextPeer(
+        self, request: pb2.UpdateNextPeerRequest, context: grpc.ServicerContext
+    ) -> pb2.SimpleStatus:
+        return self._owner.handle_update_next_peer(request)
 
 
 class ActiveWorkerServer:
@@ -153,6 +182,11 @@ class ActiveWorkerServer:
         self._next_peer_endpoint: str = ""
         self._next_channel: Optional[grpc.Channel] = None
         self._next_stub: Optional[pb2_grpc.ActiveWorkerServiceStub] = None
+        self._last_step_id: int = -1
+        self._cached_tail_vec: bytes = b""
+        self._cached_d_model: int = 0
+        self._checkpoint_mgr: Optional[CheckpointManager] = None
+        self._passive_config: PassiveStorageConfig = PassiveStorageConfig(enabled=False)
 
         self._server: Optional[grpc.Server] = None
         self.advertise_endpoint: str = f"{self.advertise_host}:{self.port}"
@@ -199,6 +233,12 @@ class ActiveWorkerServer:
         self._gateway = None
         self._engine = None
 
+        ckpt_mgr = self._checkpoint_mgr
+        self._checkpoint_mgr = None
+        if ckpt_mgr is not None:
+            ckpt_mgr.close()
+        self._passive_config = PassiveStorageConfig(enabled=False)
+
         self._session_id = ""
         self._model_id = ""
         self._layer_start = 0
@@ -206,6 +246,9 @@ class ActiveWorkerServer:
         self._is_tail = False
         self._activation_dtype = "f32"
         self._vram_used_bytes = 0
+        self._last_step_id = -1
+        self._cached_tail_vec = b""
+        self._cached_d_model = 0
         gc.collect()
 
     def handle_inspect_model(self, request: pb2.InspectModelRequest) -> pb2.InspectModelResponse:
@@ -255,6 +298,16 @@ class ActiveWorkerServer:
             return pb2.AssignStageResponse(
                 ok=False,
                 error=f"Unsupported activation_dtype '{request.activation_dtype}'",
+            )
+
+        try:
+            passive_cfg = PassiveStorageConfig.from_proto(
+                request.passive_storage if request.HasField("passive_storage") else None
+            )
+        except Exception as exc:
+            return pb2.AssignStageResponse(
+                ok=False,
+                error=f"Invalid passive_storage config: {exc}",
             )
 
         with self._state_lock:
@@ -309,6 +362,15 @@ class ActiveWorkerServer:
                         n_threads=self.n_threads,
                     )
 
+                ckpt_mgr = None
+                if passive_cfg.enabled:
+                    ckpt_mgr = CheckpointManager(
+                        config=passive_cfg,
+                        worker_id=self.worker_id,
+                        session_id=request.session_id,
+                        layer_end=int(request.layer_end),
+                    )
+
                 next_channel = None
                 next_stub = None
                 if request.next_peer_endpoint:
@@ -327,13 +389,18 @@ class ActiveWorkerServer:
                 self._vram_used_bytes = vram_used
                 self._engine = engine
                 self._gateway = gateway
+                self._checkpoint_mgr = ckpt_mgr
+                self._passive_config = passive_cfg
                 self._next_peer_endpoint = request.next_peer_endpoint
                 self._next_channel = next_channel
                 self._next_stub = next_stub
+                self._last_step_id = -1
+                self._cached_tail_vec = b""
+                self._cached_d_model = 0
 
                 logger.info(
                     "Worker [%s] assigned session=%s model=%s layers=[%d..%d) tail=%s "
-                    "gateway=%s ctx=%d backend=%s next=%s",
+                    "gateway=%s passive=%s ctx=%d backend=%s next=%s",
                     self.worker_id,
                     self._session_id,
                     self._model_id,
@@ -341,6 +408,7 @@ class ActiveWorkerServer:
                     self._layer_end,
                     self._is_tail,
                     self._gateway is not None,
+                    "ON" if self._passive_config.enabled else "OFF",
                     actual_ctx,
                     active_backend,
                     self._next_peer_endpoint or "<none>",
@@ -415,6 +483,30 @@ class ActiveWorkerServer:
             downstream = fresh_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
             return downstream, (time.perf_counter() - t_retry) * 1000.0
 
+    def _record_stage_output_locked(
+        self,
+        out_pkt: Any,
+        step_id: int,
+        is_tail: bool,
+        record_checkpoint: bool = True,
+    ) -> bytes:
+        self._last_step_id = int(step_id)
+        self._cached_d_model = int(out_pkt.d_model)
+        if is_tail:
+            final_vec = out_pkt.last_token_bytes()
+            self._cached_tail_vec = final_vec
+            return final_vec
+        if record_checkpoint and self._checkpoint_mgr is not None:
+            try:
+                self._checkpoint_mgr.record_packet(out_pkt)
+            except Exception as exc:
+                logger.warning(
+                    "Worker [%s] passive checkpoint record failed: %s",
+                    self.worker_id,
+                    exc,
+                )
+        return b""
+
     def handle_forward_activation(self, request: pb2.ActivationPacketMsg) -> pb2.ForwardResult:
         try:
             in_pkt = proto_to_packet(self._native, request)
@@ -440,9 +532,14 @@ class ActiveWorkerServer:
                 wire_dtype = self._activation_dtype
                 layer_start = self._layer_start
                 layer_end = self._layer_end
+                final_vec = self._record_stage_output_locked(
+                    out_pkt=out_pkt,
+                    step_id=int(request.step_id),
+                    is_tail=is_tail,
+                    record_checkpoint=(not is_tail),
+                )
 
             if is_tail:
-                final_vec = out_pkt.last_token_bytes()
                 tel = StageTelemetry(
                     worker_id=self.worker_id,
                     layer_start=layer_start,
@@ -509,6 +606,11 @@ class ActiveWorkerServer:
                     self._engine.reset_kv_cache()
                 if self._gateway is not None:
                     self._gateway.reset()
+                if self._checkpoint_mgr is not None:
+                    self._checkpoint_mgr.reset()
+                self._last_step_id = -1
+                self._cached_tail_vec = b""
+                self._cached_d_model = 0
                 next_stub = self._next_stub
 
             if request.propagate_downstream and next_stub is not None:
@@ -524,6 +626,401 @@ class ActiveWorkerServer:
             if not request.session_id or not self._session_id or request.session_id == self._session_id:
                 self._unload_locked()
         return pb2.SimpleStatus(ok=True)
+
+    def handle_get_stage_state(self, request: pb2.StageStateRequest) -> pb2.StageStateResponse:
+        with self._state_lock:
+            n_past = int(self._engine.get_kv_n_past()) if self._engine is not None else 0
+            ckpt_mgr = self._checkpoint_mgr
+            committed, unflushed = ckpt_mgr.get_status() if ckpt_mgr is not None else ([], 0)
+            return pb2.StageStateResponse(
+                ok=True,
+                session_id=self._session_id,
+                layer_start=self._layer_start,
+                layer_end=self._layer_end,
+                is_tail=self._is_tail,
+                n_past=n_past,
+                last_step_id=self._last_step_id,
+                cached_tail_vec=self._cached_tail_vec,
+                d_model=self._cached_d_model,
+                passive_enabled=bool(self._passive_config.enabled),
+                committed_checkpoints=committed,
+                unflushed_tokens=unflushed,
+            )
+
+    def handle_flush_checkpoint(
+        self, request: pb2.FlushCheckpointRequest
+    ) -> pb2.FlushCheckpointResponse:
+        with self._state_lock:
+            if request.session_id != self._session_id:
+                return pb2.FlushCheckpointResponse(
+                    ok=False,
+                    error=(
+                        f"FlushCheckpoint session mismatch on '{self.worker_id}': "
+                        f"expected '{self._session_id}', got '{request.session_id}'"
+                    ),
+                )
+            ckpt_mgr = self._checkpoint_mgr
+            n_past = int(self._engine.get_kv_n_past()) if self._engine is not None else 0
+            layer_end = self._layer_end
+            d_model = self._cached_d_model
+
+        if ckpt_mgr is None:
+            return pb2.FlushCheckpointResponse(
+                ok=False,
+                error=f"Passive checkpointing not enabled on worker '{self.worker_id}'",
+                n_past=n_past,
+                layer_end=layer_end,
+                d_model=d_model,
+            )
+
+        res = ckpt_mgr.flush(timeout_sec=FLUSH_TIMEOUT_SEC)
+        return pb2.FlushCheckpointResponse(
+            ok=res.ok,
+            error=res.error,
+            checkpoint_ids=res.checkpoint_ids,
+            passive_covered_tokens=res.passive_covered_tokens,
+            n_past=n_past,
+            layer_end=layer_end,
+            d_model=d_model,
+            complete_on_passive=res.complete_on_passive,
+            tail_hidden_states=res.tail_bytes,
+            tail_dtype=res.tail_dtype,
+            tail_pos_ids=res.tail_pos_ids,
+        )
+
+    def handle_restore_stage(self, request: pb2.RestoreStageRequest) -> pb2.RestoreStageResponse:
+        with self._state_lock:
+            if request.session_id != self._session_id:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="ENGINE_ERROR",
+                    error=(
+                        f"RestoreStage session mismatch on '{self.worker_id}': "
+                        f"expected '{self._session_id}', got '{request.session_id}'"
+                    ),
+                )
+            if self._engine is None:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="ENGINE_ERROR",
+                    error=f"Worker '{self.worker_id}' has no ReasoningEngine loaded",
+                )
+            if int(request.expected_layer_start) != self._layer_start:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="ENGINE_ERROR",
+                    error=(
+                        f"RestoreStage expected_layer_start mismatch on '{self.worker_id}': "
+                        f"expected {request.expected_layer_start}, got {self._layer_start}"
+                    ),
+                )
+            ckpt_mgr = self._checkpoint_mgr
+            session_id = self._session_id
+            layer_start = self._layer_start
+
+        expected_n = int(request.expected_n_tokens)
+        expected_d = int(request.expected_d_model)
+        if expected_n <= 0 or expected_d <= 0:
+            return pb2.RestoreStageResponse(
+                ok=False,
+                error_code="CHECKPOINT_CORRUPT",
+                error=f"Invalid restore shape expected_n_tokens={expected_n}, expected_d_model={expected_d}",
+            )
+
+        tail_pos_ids = [int(p) for p in request.raw_pos_ids]
+        has_raw = len(request.raw_hidden_states) > 0 or len(tail_pos_ids) > 0
+        raw_toks = len(tail_pos_ids)
+        if has_raw and raw_toks == 0:
+            return pb2.RestoreStageResponse(
+                ok=False,
+                error_code="CHECKPOINT_CORRUPT",
+                error="raw_hidden_states provided without raw_pos_ids",
+            )
+        expected_passive_tokens = expected_n - raw_toks
+        if expected_passive_tokens < 0:
+            return pb2.RestoreStageResponse(
+                ok=False,
+                error_code="CHECKPOINT_CORRUPT",
+                error=f"raw_pos_ids length ({raw_toks}) exceeds expected_n_tokens ({expected_n})",
+            )
+
+        part_a_bytes = b""
+        part_a_dtype = "f32"
+        if expected_passive_tokens > 0:
+            if not request.checkpoint_ids:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_MISSING",
+                    error="No checkpoint_ids provided for prefix tokens",
+                )
+            if ckpt_mgr is None:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_MISSING",
+                    error=f"Passive checkpointing not enabled on worker '{self.worker_id}'",
+                )
+            try:
+                part_a_bytes, part_a_dtype, _ = ckpt_mgr.restore_segments(
+                    checkpoint_ids=list(request.checkpoint_ids),
+                    expected_session_id=session_id,
+                    expected_layer_index=layer_start,
+                    expected_d_model=expected_d,
+                    expected_n_tokens=expected_passive_tokens,
+                    native=self._native,
+                )
+            except CheckpointMissingError as exc:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_MISSING",
+                    error=str(exc),
+                )
+            except CheckpointCorruptError as exc:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_CORRUPT",
+                    error=str(exc),
+                )
+            except Exception as exc:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_MISSING",
+                    error=str(exc),
+                )
+
+        part_b_bytes = b""
+        raw_dtype = (request.raw_dtype or "f32").strip().lower()
+        if has_raw:
+            expected_tail_pos = list(range(expected_passive_tokens, expected_n))
+            if tail_pos_ids != expected_tail_pos:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_CORRUPT",
+                    error=(
+                        f"raw_pos_ids mismatch: expected {expected_tail_pos}, got {tail_pos_ids}"
+                    ),
+                )
+            try:
+                validate_raw_hidden_bytes(
+                    raw_bytes=bytes(request.raw_hidden_states),
+                    dtype=raw_dtype,
+                    n_tokens=raw_toks,
+                    d_model=expected_d,
+                    native=self._native,
+                    label="RestoreStage.raw_hidden_states",
+                )
+            except CheckpointCorruptError as exc:
+                return pb2.RestoreStageResponse(
+                    ok=False,
+                    error_code="CHECKPOINT_CORRUPT",
+                    error=str(exc),
+                )
+            part_b_bytes = bytes(request.raw_hidden_states)
+
+        if expected_passive_tokens > 0 and has_raw:
+            if part_a_dtype == raw_dtype:
+                combined_bytes = part_a_bytes + part_b_bytes
+                combined_dtype = part_a_dtype
+            else:
+                part_a_f32 = (
+                    part_a_bytes
+                    if part_a_dtype == "f32"
+                    else f16_bytes_to_f32_bytes(
+                        self._native, part_a_bytes, expected_passive_tokens, expected_d
+                    )
+                )
+                part_b_f32 = (
+                    part_b_bytes
+                    if raw_dtype == "f32"
+                    else f16_bytes_to_f32_bytes(
+                        self._native, part_b_bytes, raw_toks, expected_d
+                    )
+                )
+                combined_bytes = part_a_f32 + part_b_f32
+                combined_dtype = "f32"
+        elif expected_passive_tokens > 0:
+            combined_bytes = part_a_bytes
+            combined_dtype = part_a_dtype
+        else:
+            combined_bytes = part_b_bytes
+            combined_dtype = raw_dtype
+
+        try:
+            in_pkt = self._native.ActivationPacket.from_bytes(
+                data=combined_bytes,
+                pos_ids=list(range(expected_n)),
+                n_tokens=expected_n,
+                d_model=expected_d,
+                next_layer=layer_start,
+                final_norm_applied=False,
+                is_f16=(combined_dtype == "f16"),
+            )
+            payload_in_bytes = len(combined_bytes)
+
+            with self._state_lock:
+                if request.session_id != self._session_id:
+                    return pb2.RestoreStageResponse(
+                        ok=False,
+                        error_code="ENGINE_ERROR",
+                        error="Session changed during RestoreStage",
+                    )
+                if self._engine is None:
+                    return pb2.RestoreStageResponse(
+                        ok=False,
+                        error_code="ENGINE_ERROR",
+                        error=f"Worker '{self.worker_id}' lost ReasoningEngine during RestoreStage",
+                    )
+                self._engine.reset_kv_cache()
+                out_pkt, compute_ms = self._engine.forward_packet(in_pkt)
+                n_past = int(self._engine.get_kv_n_past())
+                is_tail = self._is_tail
+                next_stub = self._next_stub
+                wire_dtype = self._activation_dtype
+                l_start = self._layer_start
+                l_end = self._layer_end
+
+                last_row = out_pkt.last_token_bytes()
+                if is_tail:
+                    self._record_stage_output_locked(
+                        out_pkt=out_pkt,
+                        step_id=int(request.step_id),
+                        is_tail=True,
+                        record_checkpoint=False,
+                    )
+                else:
+                    if self._checkpoint_mgr is not None:
+                        self._checkpoint_mgr.reset()
+                    self._record_stage_output_locked(
+                        out_pkt=out_pkt,
+                        step_id=int(request.step_id),
+                        is_tail=False,
+                        record_checkpoint=True,
+                    )
+
+            if is_tail:
+                tel = StageTelemetry(
+                    worker_id=self.worker_id,
+                    layer_start=l_start,
+                    layer_end=l_end,
+                    compute_ms=float(compute_ms),
+                    forward_rpc_ms=0.0,
+                    payload_in_bytes=payload_in_bytes,
+                    payload_out_bytes=len(last_row),
+                )
+                return pb2.RestoreStageResponse(
+                    ok=True,
+                    n_past=n_past,
+                    last_output_row=last_row,
+                    d_model=int(out_pkt.d_model),
+                    final_hidden_vec=last_row,
+                    stage_telemetry=[tel.to_proto()],
+                )
+
+            if request.propagate_downstream:
+                if next_stub is None:
+                    return pb2.RestoreStageResponse(
+                        ok=False,
+                        error_code="ENGINE_ERROR",
+                        error=f"Worker '{self.worker_id}' missing next_peer_endpoint for propagate_downstream",
+                    )
+                next_msg = packet_to_proto(
+                    out_pkt,
+                    session_id=request.session_id,
+                    step_id=int(request.step_id),
+                    dtype=wire_dtype,
+                )
+                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
+                if not downstream.ok:
+                    return pb2.RestoreStageResponse(
+                        ok=False,
+                        error_code="ENGINE_ERROR",
+                        error=downstream.error,
+                    )
+                tel = StageTelemetry(
+                    worker_id=self.worker_id,
+                    layer_start=l_start,
+                    layer_end=l_end,
+                    compute_ms=float(compute_ms),
+                    forward_rpc_ms=rpc_ms,
+                    payload_in_bytes=payload_in_bytes,
+                    payload_out_bytes=len(next_msg.hidden_states),
+                )
+                return pb2.RestoreStageResponse(
+                    ok=True,
+                    n_past=n_past,
+                    last_output_row=last_row,
+                    d_model=int(downstream.d_model),
+                    final_hidden_vec=downstream.final_hidden_vec,
+                    stage_telemetry=[tel.to_proto(), *downstream.stage_telemetry],
+                )
+
+            tel = StageTelemetry(
+                worker_id=self.worker_id,
+                layer_start=l_start,
+                layer_end=l_end,
+                compute_ms=float(compute_ms),
+                forward_rpc_ms=0.0,
+                payload_in_bytes=payload_in_bytes,
+                payload_out_bytes=len(last_row),
+            )
+            return pb2.RestoreStageResponse(
+                ok=True,
+                n_past=n_past,
+                last_output_row=last_row,
+                d_model=int(out_pkt.d_model),
+                stage_telemetry=[tel.to_proto()],
+            )
+        except Exception as exc:
+            logger.exception("Worker [%s] RestoreStage failed", self.worker_id)
+            return pb2.RestoreStageResponse(
+                ok=False,
+                error_code="ENGINE_ERROR",
+                error=str(exc),
+            )
+
+    def handle_update_next_peer(self, request: pb2.UpdateNextPeerRequest) -> pb2.SimpleStatus:
+        with self._state_lock:
+            if request.session_id != self._session_id:
+                return pb2.SimpleStatus(
+                    ok=False,
+                    error=(
+                        f"UpdateNextPeer session mismatch on '{self.worker_id}': "
+                        f"expected '{self._session_id}', got '{request.session_id}'"
+                    ),
+                )
+            if bool(request.is_tail) != self._is_tail:
+                return pb2.SimpleStatus(
+                    ok=False,
+                    error="Cannot toggle is_tail via UpdateNextPeer; use AssignStage",
+                )
+            if request.next_peer_endpoint and request.next_peer_endpoint == self.advertise_endpoint:
+                return pb2.SimpleStatus(
+                    ok=False,
+                    error="next_peer_endpoint cannot match worker's own endpoint",
+                )
+
+            if self._next_channel is not None:
+                try:
+                    self._next_channel.close()
+                except Exception:
+                    pass
+            self._next_channel = None
+            self._next_stub = None
+            self._next_peer_endpoint = request.next_peer_endpoint
+
+            if self._next_peer_endpoint:
+                self._next_channel = grpc.insecure_channel(
+                    self._next_peer_endpoint,
+                    options=GRPC_CHANNEL_OPTIONS,
+                )
+                self._next_stub = pb2_grpc.ActiveWorkerServiceStub(self._next_channel)
+
+            logger.info(
+                "Worker [%s] updated next_peer_endpoint=%s for session=%s",
+                self.worker_id,
+                self._next_peer_endpoint or "<none>",
+                self._session_id,
+            )
+            return pb2.SimpleStatus(ok=True)
 
     def handle_run_prompt(self, request: pb2.RunPromptRequest, context: grpc.ServicerContext):
         with self._prompt_lock:
@@ -560,11 +1057,18 @@ class ActiveWorkerServer:
                     layer_end = self._layer_end
                     if has_engine:
                         out_pkt, compute_ms = self._engine.forward_packet(pkt)
+                        rec_final = self._record_stage_output_locked(
+                            out_pkt=out_pkt,
+                            step_id=step_id,
+                            is_tail=is_tail,
+                            record_checkpoint=(not is_tail),
+                        )
                     else:
                         out_pkt, compute_ms = pkt, 0.0
+                        rec_final = out_pkt.last_token_bytes() if is_tail else b""
 
                 if is_tail:
-                    final_vec = out_pkt.last_token_bytes()
+                    final_vec = rec_final
                     tels: List[StageTelemetry] = []
                     if has_engine:
                         tels.append(
@@ -613,9 +1117,16 @@ class ActiveWorkerServer:
 
             stream_queue: queue.SimpleQueue[Tuple[str, Any]] = queue.SimpleQueue()
             sampling = SamplingParams.from_proto(request.sampler if request.HasField("sampler") else None)
+            prompt_tok_count = [0]
+
+            def on_prompt_tokens(n_toks: int) -> None:
+                prompt_tok_count[0] = int(n_toks)
 
             def on_token(token_id: int, piece: str) -> None:
-                stream_queue.put(("token", (token_id, piece)))
+                stream_queue.put(("token", (token_id, piece, prompt_tok_count[0])))
+
+            resumed_ids = [int(t) for t in request.resume_generated_token_ids]
+            resume_h_last = bytes(request.resume_h_last) if request.resume_h_last else None
 
             def run_job() -> None:
                 try:
@@ -627,6 +1138,9 @@ class ActiveWorkerServer:
                         sampling=sampling,
                         forward_fn=forward_fn,
                         on_token=on_token,
+                        resume_generated_token_ids=resumed_ids or None,
+                        resume_h_last=resume_h_last,
+                        on_prompt_tokens=on_prompt_tokens,
                     )
                     stream_queue.put(("done", res))
                 except Exception as exc:
@@ -650,11 +1164,12 @@ class ActiveWorkerServer:
                     continue
 
                 if kind == "token":
-                    tid, piece = payload
+                    tid, piece, p_toks = payload
                     yield pb2.PromptStreamChunk(
                         token_id=int(tid),
                         text_piece=piece,
                         is_final=False,
+                        prompt_tokens=int(p_toks),
                     )
                 elif kind == "done":
                     res = payload

@@ -19,6 +19,7 @@ class WorkerRegistry:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._workers: Dict[str, WorkerRecord] = {}
+        self._reg_seq: int = 0
 
     def register(
         self,
@@ -38,8 +39,23 @@ class WorkerRegistry:
                 last_heartbeat=now,
             )
             self._workers[worker_id] = rec
+            self._reg_seq += 1
             self._cond.notify_all()
             return rec
+
+    def current_reg_seq(self) -> int:
+        with self._lock:
+            return self._reg_seq
+
+    def wait_for_change(self, last_seq: int, timeout_sec: float) -> int:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        with self._cond:
+            while self._reg_seq == last_seq:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._cond.wait(timeout=remaining)
+            return self._reg_seq
 
     def heartbeat(
         self,
