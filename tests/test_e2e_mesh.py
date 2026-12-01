@@ -6,17 +6,19 @@ from concurrent import futures
 import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import grpc
+import pytest
 
 from opengp_mesh.common.config import GRPC_CHANNEL_OPTIONS
 from opengp_mesh.common.models import SamplingParams
 from opengp_mesh.proto import active_mesh_pb2 as pb2
 from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
-from opengp_mesh.worker import ActiveWorkerServer
+from opengp_mesh.worker import ActiveWorkerServer, ModelCatalog
 
 from .gguf_fixture import write_tiny_llama_gguf
 
@@ -410,6 +412,110 @@ def test_daemon_status_and_concurrent_submit_batch_parity(tmp_path: Path) -> Non
         finally:
             channel.close()
     finally:
+        for w in workers:
+            w.stop()
+        srv.stop()
+
+
+def test_model_catalog_accepts_gguf_file_in_models_dir(tmp_path: Path) -> None:
+    model_path = write_tiny_llama_gguf(tmp_path / "direct_file.gguf", n_layers=6)
+    catalog = ModelCatalog(models_dirs=[model_path])
+    assert catalog.available_models() == ["direct_file.gguf"]
+    assert catalog.resolve("direct_file.gguf") == model_path.resolve()
+
+
+def test_worker_crash_and_rejoin_auto_rehydrates_stage(tmp_path: Path) -> None:
+    model_path = write_tiny_llama_gguf(tmp_path / "tiny_crash.gguf", n_layers=6)
+    prompt = "Hello world"
+    max_tokens = 8
+    ctx_size = 128
+    expected = _run_opengp_infer_greedy(model_path, prompt, max_tokens=max_tokens, ctx_size=ctx_size)
+    greedy = SamplingParams(temperature=0.0, repeat_penalty=1.0)
+
+    srv = CentralServer(
+        host="127.0.0.1",
+        port=0,
+        gateway_mode="server",
+        model_path=model_path,
+        heartbeat_interval_sec=0.5,
+        lm_head_device="cpu",
+    )
+    srv.start()
+    workers = _boot_workers(model_path, srv.port, count=3)
+    w2_rejoined: ActiveWorkerServer | None = None
+
+    try:
+        assignments = srv.assign_pipeline(min_workers=3, wait_timeout_sec=10.0, ctx_size=ctx_size)
+        assert [(a.worker_id, a.layer_start, a.layer_end) for a in assignments] == [
+            ("w0", 0, 2),
+            ("w1", 2, 4),
+            ("w2", 4, 6),
+        ]
+        orig_session = srv.session_id
+
+        res_before = srv.run_batch([prompt], max_tokens=max_tokens, sampling=greedy)[0]
+        assert res_before.response_text == expected
+
+        # Simulate crash of Tail worker w2 while server + w0 + w1 stay running
+        w2_port = workers[2].port
+        workers[2].stop()
+
+        with pytest.raises(RuntimeError):
+            srv.run_batch([prompt], max_tokens=max_tokens, sampling=greedy)
+
+        # Restart a fresh w2 process on the same worker_id and port
+        w2_rejoined = ActiveWorkerServer(
+            worker_id="w2",
+            server_endpoint=f"127.0.0.1:{srv.port}",
+            host="127.0.0.1",
+            port=w2_port,
+            advertise_host="127.0.0.1",
+            model_paths=[model_path],
+            device="cpu",
+            n_threads=2,
+        )
+        w2_rejoined.start(register=True, wait_for_registration=True)
+
+        # Wait until CentralServer automatically re-hydrates w2's stage in background
+        channel = grpc.insecure_channel(f"127.0.0.1:{srv.port}", options=GRPC_CHANNEL_OPTIONS)
+        try:
+            stub = pb2_grpc.CoordinatorServiceStub(channel)
+            deadline = time.monotonic() + 5.0
+            rehydrated = False
+            while time.monotonic() < deadline:
+                st = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=5.0)
+                by_id = {w.worker_id: w for w in st.workers}
+                if "w2" in by_id and by_id["w2"].active_session_id == orig_session:
+                    rehydrated = True
+                    break
+                time.sleep(0.05)
+            assert rehydrated, "w2 was not automatically re-hydrated to active session"
+
+            # Subsequent prompt runs seamlessly with w0 & w1 still hot in the same session
+            req = pb2.SubmitBatchRequest(
+                prompts=[prompt],
+                max_tokens=max_tokens,
+                sampler=greedy.to_proto(),
+            )
+            pieces: List[str] = []
+            prefill_workers: List[str] = []
+            for ev in stub.SubmitBatch(req, timeout=30.0):
+                assert not ev.error, f"SubmitBatch failed after w2 rejoin: {ev.error}"
+                if ev.batch_done:
+                    break
+                if ev.prompt_done:
+                    prefill_workers = [t.worker_id for t in ev.prefill_telemetry]
+                elif ev.text_piece:
+                    pieces.append(ev.text_piece)
+
+            assert "".join(pieces) == expected
+            assert prefill_workers == ["w0", "w1", "w2"]
+            assert srv.session_id == orig_session
+        finally:
+            channel.close()
+    finally:
+        if w2_rejoined is not None:
+            w2_rejoined.stop()
         for w in workers:
             w.stop()
         srv.stop()

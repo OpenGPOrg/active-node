@@ -132,6 +132,11 @@ class ActiveWorkerServer:
 
         self._native = load_opengp_native()
         self.catalog = ModelCatalog(models_dirs=models_dirs, model_paths=model_paths)
+        if not self.catalog.available_models():
+            logger.warning(
+                "Worker [%s] found 0 GGUF models; pass --model <file.gguf> or --models-dir <dir>",
+                self.worker_id,
+            )
         self.hardware = self._probe_worker_hardware()
 
         self._state_lock = threading.RLock()
@@ -374,6 +379,42 @@ class ActiveWorkerServer:
                 self._layer_end,
             )
 
+    def _forward_downstream_with_reconnect(
+        self,
+        next_stub: pb2_grpc.ActiveWorkerServiceStub,
+        next_msg: pb2.ActivationPacketMsg,
+    ) -> Tuple[pb2.ForwardResult, float]:
+        t0 = time.perf_counter()
+        try:
+            downstream = next_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
+            return downstream, (time.perf_counter() - t0) * 1000.0
+        except grpc.RpcError as exc:
+            if exc.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            with self._state_lock:
+                if next_msg.session_id != self._session_id or not self._next_peer_endpoint:
+                    raise
+                logger.info(
+                    "Worker [%s] refreshing downstream channel to %s after UNAVAILABLE",
+                    self.worker_id,
+                    self._next_peer_endpoint,
+                )
+                if self._next_channel is not None:
+                    try:
+                        self._next_channel.close()
+                    except Exception:
+                        pass
+                self._next_channel = grpc.insecure_channel(
+                    self._next_peer_endpoint,
+                    options=GRPC_CHANNEL_OPTIONS,
+                )
+                self._next_stub = pb2_grpc.ActiveWorkerServiceStub(self._next_channel)
+                fresh_stub = self._next_stub
+
+            t_retry = time.perf_counter()
+            downstream = fresh_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
+            return downstream, (time.perf_counter() - t_retry) * 1000.0
+
     def handle_forward_activation(self, request: pb2.ActivationPacketMsg) -> pb2.ForwardResult:
         try:
             in_pkt = proto_to_packet(self._native, request)
@@ -430,9 +471,7 @@ class ActiveWorkerServer:
                 step_id=int(request.step_id),
                 dtype=wire_dtype,
             )
-            t0 = time.perf_counter()
-            downstream = next_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
-            rpc_ms = (time.perf_counter() - t0) * 1000.0
+            downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
             if not downstream.ok:
                 return pb2.ForwardResult(ok=False, error=downstream.error)
 
@@ -458,7 +497,7 @@ class ActiveWorkerServer:
     def handle_reset_session(self, request: pb2.ResetSessionRequest) -> pb2.SimpleStatus:
         try:
             with self._state_lock:
-                if request.session_id and self._session_id and request.session_id != self._session_id:
+                if request.session_id and request.session_id != self._session_id:
                     return pb2.SimpleStatus(
                         ok=False,
                         error=(
@@ -552,9 +591,7 @@ class ActiveWorkerServer:
                     step_id=step_id,
                     dtype=wire_dtype,
                 )
-                t0 = time.perf_counter()
-                downstream = next_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
-                rpc_ms = (time.perf_counter() - t0) * 1000.0
+                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
                 if not downstream.ok:
                     raise RuntimeError(downstream.error)
 

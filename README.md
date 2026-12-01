@@ -10,6 +10,7 @@ Distributed active compute mesh and BOINC-style batch inference coordinator buil
   - `worker`: Zero-model Central Server holds no GGUF files and delegates `Gateway` execution to Stage 0 (`ActiveWorkerService.RunPrompt` streaming RPC).
 - **Chained Data Plane (`proto/active_mesh.proto`)**: `Gateway -> Stage 0 -> Stage 1 -> ... -> Tail`, with Tail returning only the final hidden vector `H_L[-1]` (`d_model * 4` bytes) back up the call chain.
 - **Order-Independent Workers & Auto-Re-Registration**: Workers can start before or after the Central Server (`--register-timeout 0`, the default) and automatically re-register via their heartbeat loop whenever the Central Server restarts.
+- **Automatic Stage Re-Hydration on Worker Rejoin**: If an active worker drops/crashes after a pipeline has been assigned and later rejoins (with the same `worker_id`), the Central Server automatically re-assigns its `[layer_start .. layer_end)` slice without reloading healthy peers, and upstream peers transparently refresh stale gRPC channels on reconnect.
 
 ---
 
@@ -75,7 +76,7 @@ In a new terminal, check cluster status or submit batch jobs (supports both `--p
   --out batch_results.jsonl
 ```
 
-If you restart `main.py server --serve` (for example to switch `--gateway-mode worker` or swap models), the 3 running worker processes automatically re-register within ~1 second without needing to be restarted.
+If you restart `main.py server --serve` (for example to switch `--gateway-mode worker` or swap models), the 3 running worker processes automatically re-register within ~1 second without needing to be restarted. Conversely, if a worker crashes and you restart that worker with the same `--worker-id`, the running Central Server automatically re-hydrates its layer slice so subsequent `submit` jobs continue working cleanly.
 
 ### Workflow 2: Interactive REPL (`-i` / `--interactive`)
 Run an interactive prompt loop directly on the server terminal while keeping weights pinned across turns (`/status` prints cluster state, `/quit` exits cleanly):

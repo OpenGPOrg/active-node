@@ -74,6 +74,7 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
             hw.device_name,
             list(request.available_models),
         )
+        self._owner.on_worker_registered(request.worker_id, request.endpoint)
         return pb2.RegisterWorkerResponse(
             ok=True,
             heartbeat_interval_sec=self._owner.heartbeat_interval_sec,
@@ -159,6 +160,11 @@ class CentralServer:
         self.assignments: List[StageAssignment] = []
         self.effective_ctx_size: int = 0
         self._activation_dtype: str = "f32"
+        self._last_ctx_size: int = 512
+        self._last_kv_precision: str = "f16"
+        self._last_vram_utilization: float = 0.80
+        self._last_gateway_worker_id: Optional[str] = None
+        self._last_min_workers: int = 1
         self._gateway: Optional[Gateway] = None
 
     def start(self) -> None:
@@ -198,6 +204,16 @@ class CentralServer:
                 self._stubs[endpoint] = stub
             return stub
 
+    def _reset_worker_stub(self, endpoint: str) -> None:
+        with self._stub_lock:
+            self._stubs.pop(endpoint, None)
+            ch = self._channels.pop(endpoint, None)
+            if ch is not None:
+                try:
+                    ch.close()
+                except Exception:
+                    pass
+
     def _inspect_target_model(self, workers: List[WorkerRecord]) -> ModelInfo:
         if self.gateway_mode == "server":
             assert self._model_path is not None
@@ -223,6 +239,246 @@ class CentralServer:
             f"Failed to inspect model '{self.model_id}' via any active worker: {'; '.join(errors)}"
         )
 
+    def _send_assign_stage(
+        self,
+        session_id: str,
+        stage: StageAssignment,
+        ctx_size: int,
+        kv_precision: str,
+        activation_dtype: str,
+        vram_utilization: float,
+    ) -> pb2.AssignStageResponse:
+        self._reset_worker_stub(stage.endpoint)
+        stub = self._get_worker_stub(stage.endpoint)
+        req = pb2.AssignStageRequest(
+            session_id=session_id,
+            model_id=self.model_id,
+            layer_start=stage.layer_start,
+            layer_end=stage.layer_end,
+            ctx_size=int(ctx_size),
+            next_peer_endpoint=stage.next_peer_endpoint,
+            is_tail=stage.is_tail,
+            kv_precision=kv_precision,
+            enable_gateway=stage.enable_gateway,
+            lm_head_device=self.lm_head_device,
+            activation_dtype=activation_dtype,
+            vram_utilization=float(vram_utilization),
+        )
+        return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
+
+    def _assign_workers_locked(
+        self,
+        workers: List[WorkerRecord],
+        ctx_size: int,
+        kv_precision: str,
+        activation_dtype: str,
+        vram_utilization: float,
+        gateway_worker_id: Optional[str],
+    ) -> List[StageAssignment]:
+        model_info = self._inspect_target_model(workers)
+
+        assignments = LayerPlanner.plan(
+            model=model_info,
+            workers=workers,
+            ctx_size=ctx_size,
+            kv_precision=kv_precision,
+            vram_utilization=vram_utilization,
+            gateway_mode=self.gateway_mode,
+            gateway_worker_id=gateway_worker_id,
+        )
+
+        session_id = uuid.uuid4().hex[:12]
+        responses: Dict[int, pb2.AssignStageResponse] = {}
+        failures: List[str] = []
+        with futures.ThreadPoolExecutor(max_workers=len(assignments)) as pool:
+            future_map = {
+                pool.submit(
+                    self._send_assign_stage,
+                    session_id,
+                    stage,
+                    ctx_size,
+                    kv_precision,
+                    activation_dtype,
+                    vram_utilization,
+                ): stage
+                for stage in assignments
+            }
+            for fut in futures.as_completed(future_map):
+                stage = future_map[fut]
+                try:
+                    resp = fut.result()
+                    if resp.ok:
+                        responses[stage.stage_index] = resp
+                    else:
+                        failures.append(f"{stage.worker_id}: {resp.error}")
+                except Exception as exc:
+                    failures.append(f"{stage.worker_id}: {exc}")
+
+        if failures:
+            for idx in responses:
+                stage = assignments[idx]
+                try:
+                    self._get_worker_stub(stage.endpoint).UnloadStage(
+                        pb2.UnloadStageRequest(session_id=session_id),
+                        timeout=RESET_TIMEOUT_SEC,
+                    )
+                except Exception:
+                    pass
+            raise RuntimeError(f"AssignStage failed: {'; '.join(failures)}")
+
+        for stage in assignments:
+            resp = responses[stage.stage_index]
+            stage.actual_ctx_size = int(resp.actual_ctx_size)
+            stage.n_resident_layers = int(resp.n_resident_layers)
+            stage.n_streamed_layers = int(resp.n_streamed_layers)
+            stage.active_backend = resp.active_backend
+            self.registry.heartbeat(
+                worker_id=stage.worker_id,
+                active_session_id=session_id,
+                vram_used_bytes=int(resp.vram_used_bytes),
+            )
+
+        effective_ctx = min(s.actual_ctx_size for s in assignments)
+        if effective_ctx < ctx_size:
+            logger.warning(
+                "Effective ctx_size clamped from %d to %d due to tight worker memory",
+                ctx_size,
+                effective_ctx,
+            )
+
+        if self.gateway_mode == "server" and self._gateway is None:
+            assert self._model_path is not None
+            gw = Gateway()
+            gw.initialize(
+                model_path=str(self._model_path),
+                lm_head_device=self.lm_head_device,
+                gpu_device_id=self.gpu_device_id,
+                n_threads=self.n_threads,
+            )
+            self._gateway = gw
+
+        self.session_id = session_id
+        self.model_info = model_info
+        self.assignments = assignments
+        self.effective_ctx_size = effective_ctx
+        self._activation_dtype = activation_dtype
+        self._last_ctx_size = int(ctx_size)
+        self._last_kv_precision = kv_precision
+        self._last_vram_utilization = float(vram_utilization)
+        self._last_gateway_worker_id = gateway_worker_id
+        return assignments
+
+    def _rehydrate_stage_locked(self, stage: StageAssignment) -> None:
+        resp = self._send_assign_stage(
+            session_id=self.session_id,
+            stage=stage,
+            ctx_size=self._last_ctx_size,
+            kv_precision=self._last_kv_precision,
+            activation_dtype=self._activation_dtype,
+            vram_utilization=self._last_vram_utilization,
+        )
+        if not resp.ok:
+            raise RuntimeError(
+                f"Failed to re-hydrate worker '{stage.worker_id}' for session={self.session_id}: {resp.error}"
+            )
+        stage.actual_ctx_size = int(resp.actual_ctx_size)
+        stage.n_resident_layers = int(resp.n_resident_layers)
+        stage.n_streamed_layers = int(resp.n_streamed_layers)
+        stage.active_backend = resp.active_backend
+        self.effective_ctx_size = min(s.actual_ctx_size for s in self.assignments)
+        self.registry.heartbeat(
+            worker_id=stage.worker_id,
+            active_session_id=self.session_id,
+            vram_used_bytes=int(resp.vram_used_bytes),
+        )
+        logger.info(
+            "Re-hydrated stage %d worker [%s] (%s) layers=[%d..%d) for session=%s",
+            stage.stage_index,
+            stage.worker_id,
+            stage.endpoint,
+            stage.layer_start,
+            stage.layer_end,
+            self.session_id,
+        )
+
+    def on_worker_registered(self, worker_id: str, endpoint: str) -> None:
+        if not self._is_running:
+            return
+        if not any(stage.worker_id == worker_id for stage in list(self.assignments)):
+            return
+
+        def _bg_rehydrate() -> None:
+            with self._batch_lock:
+                if not self._is_running or not self.assignments or not self.session_id:
+                    return
+                stage = next((s for s in self.assignments if s.worker_id == worker_id), None)
+                if stage is None:
+                    return
+                rec = self.registry.get_worker(worker_id)
+                if rec is None:
+                    return
+                try:
+                    if rec.endpoint == stage.endpoint:
+                        if rec.active_session_id != self.session_id:
+                            self._rehydrate_stage_locked(stage)
+                    else:
+                        self._reset_worker_stub(stage.endpoint)
+                        self._reset_worker_stub(rec.endpoint)
+                        workers = self.registry.list_live_workers(model_id=self.model_id)
+                        if len(workers) >= max(1, len(self.assignments)):
+                            logger.info(
+                                "Worker [%s] rejoined on new endpoint %s — refreshing pipeline",
+                                worker_id,
+                                rec.endpoint,
+                            )
+                            self._assign_workers_locked(
+                                workers=workers,
+                                ctx_size=self._last_ctx_size,
+                                kv_precision=self._last_kv_precision,
+                                activation_dtype=self._activation_dtype,
+                                vram_utilization=self._last_vram_utilization,
+                                gateway_worker_id=self._last_gateway_worker_id,
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "Background stage re-hydration failed for worker [%s]: %s",
+                        worker_id,
+                        exc,
+                    )
+
+        threading.Thread(
+            target=_bg_rehydrate,
+            name=f"rehydrate-{worker_id}",
+            daemon=True,
+        ).start()
+
+    def _ensure_pipeline_hydrated_locked(self) -> None:
+        stages = list(self.assignments)
+        if not stages:
+            return
+
+        records = {s.worker_id: self.registry.get_worker(s.worker_id) for s in stages}
+        if any(
+            (rec := records.get(s.worker_id)) is not None and rec.endpoint != s.endpoint
+            for s in stages
+        ):
+            workers = self.registry.list_live_workers(model_id=self.model_id)
+            if len(workers) >= len(stages):
+                self._assign_workers_locked(
+                    workers=workers,
+                    ctx_size=self._last_ctx_size,
+                    kv_precision=self._last_kv_precision,
+                    activation_dtype=self._activation_dtype,
+                    vram_utilization=self._last_vram_utilization,
+                    gateway_worker_id=self._last_gateway_worker_id,
+                )
+                return
+
+        for stage in stages:
+            rec = records.get(stage.worker_id)
+            if rec is not None and rec.active_session_id != self.session_id:
+                self._rehydrate_stage_locked(stage)
+
     def assign_pipeline(
         self,
         min_workers: int = 1,
@@ -244,98 +500,15 @@ class CentralServer:
         )
 
         with self._batch_lock:
-            model_info = self._inspect_target_model(workers)
-
-            assignments = LayerPlanner.plan(
-                model=model_info,
+            self._last_min_workers = int(min_workers)
+            return self._assign_workers_locked(
                 workers=workers,
                 ctx_size=ctx_size,
                 kv_precision=kv_precision,
+                activation_dtype=wire_dtype,
                 vram_utilization=vram_utilization,
-                gateway_mode=self.gateway_mode,
                 gateway_worker_id=gateway_worker_id,
             )
-
-            session_id = uuid.uuid4().hex[:12]
-
-            def send_assign(stage: StageAssignment) -> pb2.AssignStageResponse:
-                stub = self._get_worker_stub(stage.endpoint)
-                req = pb2.AssignStageRequest(
-                    session_id=session_id,
-                    model_id=self.model_id,
-                    layer_start=stage.layer_start,
-                    layer_end=stage.layer_end,
-                    ctx_size=int(ctx_size),
-                    next_peer_endpoint=stage.next_peer_endpoint,
-                    is_tail=stage.is_tail,
-                    kv_precision=kv_precision,
-                    enable_gateway=stage.enable_gateway,
-                    lm_head_device=self.lm_head_device,
-                    activation_dtype=wire_dtype,
-                    vram_utilization=float(vram_utilization),
-                )
-                return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
-
-            responses: Dict[int, pb2.AssignStageResponse] = {}
-            failures: List[str] = []
-            with futures.ThreadPoolExecutor(max_workers=len(assignments)) as pool:
-                future_map = {pool.submit(send_assign, stage): stage for stage in assignments}
-                for fut in futures.as_completed(future_map):
-                    stage = future_map[fut]
-                    try:
-                        resp = fut.result()
-                        if resp.ok:
-                            responses[stage.stage_index] = resp
-                        else:
-                            failures.append(f"{stage.worker_id}: {resp.error}")
-                    except Exception as exc:
-                        failures.append(f"{stage.worker_id}: {exc}")
-
-            if failures:
-                for idx in responses:
-                    stage = assignments[idx]
-                    try:
-                        self._get_worker_stub(stage.endpoint).UnloadStage(
-                            pb2.UnloadStageRequest(session_id=session_id),
-                            timeout=RESET_TIMEOUT_SEC,
-                        )
-                    except Exception:
-                        pass
-                raise RuntimeError(f"AssignStage failed: {'; '.join(failures)}")
-
-            for stage in assignments:
-                resp = responses[stage.stage_index]
-                stage.actual_ctx_size = int(resp.actual_ctx_size)
-                stage.n_resident_layers = int(resp.n_resident_layers)
-                stage.n_streamed_layers = int(resp.n_streamed_layers)
-                stage.active_backend = resp.active_backend
-
-            effective_ctx = min(s.actual_ctx_size for s in assignments)
-            if effective_ctx < ctx_size:
-                logger.warning(
-                    "Effective ctx_size clamped from %d to %d due to tight worker memory",
-                    ctx_size,
-                    effective_ctx,
-                )
-
-            if self.gateway_mode == "server":
-                if self._gateway is None:
-                    assert self._model_path is not None
-                    gw = Gateway()
-                    gw.initialize(
-                        model_path=str(self._model_path),
-                        lm_head_device=self.lm_head_device,
-                        gpu_device_id=self.gpu_device_id,
-                        n_threads=self.n_threads,
-                    )
-                    self._gateway = gw
-
-            self.session_id = session_id
-            self.model_info = model_info
-            self.assignments = assignments
-            self.effective_ctx_size = effective_ctx
-            self._activation_dtype = wire_dtype
-            return assignments
 
     def reset_session(self) -> None:
         if not self.assignments:
@@ -360,6 +533,10 @@ class CentralServer:
                     resp = fut.result()
                     if not resp.ok:
                         errors.append(f"{stage.worker_id}: {resp.error}")
+                except grpc.RpcError as exc:
+                    if exc.code() == grpc.StatusCode.UNAVAILABLE:
+                        self._reset_worker_stub(stage.endpoint)
+                    errors.append(f"{stage.worker_id}: {exc}")
                 except Exception as exc:
                     errors.append(f"{stage.worker_id}: {exc}")
         if errors:
@@ -377,20 +554,45 @@ class CentralServer:
         if not self.assignments:
             raise RuntimeError("No active pipeline assigned; call assign_pipeline() first")
 
-        self.reset_session()
-        stage0_stub = self._get_worker_stub(self.assignments[0].endpoint)
+        self._ensure_pipeline_hydrated_locked()
+        try:
+            self.reset_session()
+        except RuntimeError as exc:
+            if "ResetSession mismatch" in str(exc):
+                rehydrated_any = False
+                for stage in self.assignments:
+                    if f"{stage.worker_id}:" in str(exc) and self.registry.get_worker(stage.worker_id) is not None:
+                        self._rehydrate_stage_locked(stage)
+                        rehydrated_any = True
+                if not rehydrated_any:
+                    raise
+                self.reset_session()
+            else:
+                raise
+
+        stage0_endpoint = self.assignments[0].endpoint
+        stage0_stub = self._get_worker_stub(stage0_endpoint)
 
         if self.gateway_mode == "server":
             assert self._gateway is not None
 
             def forward_fn(pkt: object, step_id: int) -> Tuple[bytes, List[StageTelemetry]]:
+                nonlocal stage0_stub
                 msg = packet_to_proto(
                     pkt,
                     session_id=self.session_id,
                     step_id=step_id,
                     dtype=self._activation_dtype,
                 )
-                resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                try:
+                    resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                except grpc.RpcError as exc:
+                    if exc.code() != grpc.StatusCode.UNAVAILABLE:
+                        raise
+                    self._reset_worker_stub(stage0_endpoint)
+                    stage0_stub = self._get_worker_stub(stage0_endpoint)
+                    resp = stage0_stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+
                 if not resp.ok:
                     raise RuntimeError(f"ForwardActivation failed: {resp.error}")
                 tels = [StageTelemetry.from_proto(t) for t in resp.stage_telemetry]
@@ -422,18 +624,32 @@ class CentralServer:
         gen_ids: List[int] = []
         final_chunk: Optional[pb2.PromptStreamChunk] = None
 
-        for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
-            if chunk.error:
-                raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
-            if not chunk.is_final:
-                if chunk.text_piece:
-                    pieces.append(chunk.text_piece)
-                if chunk.token_id >= 0:
-                    gen_ids.append(int(chunk.token_id))
-                if on_token is not None:
-                    on_token(prompt_idx, int(chunk.token_id), chunk.text_piece)
-            else:
-                final_chunk = chunk
+        for attempt in range(2):
+            try:
+                for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
+                    if chunk.error:
+                        raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
+                    if not chunk.is_final:
+                        if chunk.text_piece:
+                            pieces.append(chunk.text_piece)
+                        if chunk.token_id >= 0:
+                            gen_ids.append(int(chunk.token_id))
+                        if on_token is not None:
+                            on_token(prompt_idx, int(chunk.token_id), chunk.text_piece)
+                    else:
+                        final_chunk = chunk
+                break
+            except grpc.RpcError as exc:
+                if (
+                    attempt == 0
+                    and exc.code() == grpc.StatusCode.UNAVAILABLE
+                    and not pieces
+                    and not gen_ids
+                ):
+                    self._reset_worker_stub(stage0_endpoint)
+                    stage0_stub = self._get_worker_stub(stage0_endpoint)
+                    continue
+                raise
 
         if final_chunk is None:
             raise RuntimeError("Worker RunPrompt stream ended without final summary chunk")
@@ -659,6 +875,7 @@ class CentralServer:
             self._server.wait_for_termination()
 
     def stop(self, grace: float = 2.0) -> None:
+        self._is_running = False
         try:
             self.unload_pipeline()
         except Exception:
@@ -677,5 +894,4 @@ class CentralServer:
             stop_ev = self._server.stop(grace)
             stop_ev.wait(timeout=max(grace, 0.0) + 1.0)
             self._server = None
-        self._is_running = False
         logger.info("CentralServer stopped.")

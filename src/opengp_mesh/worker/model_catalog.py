@@ -26,6 +26,9 @@ class ModelCatalog:
 
     def add_directory(self, directory: str | Path) -> None:
         dir_path = Path(directory).expanduser().resolve()
+        if dir_path.is_file() and dir_path.suffix.lower() == ".gguf":
+            self.add_file(dir_path)
+            return
         if not dir_path.is_dir():
             return
         for gguf_path in sorted(dir_path.glob("*.gguf")):

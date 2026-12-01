@@ -66,6 +66,16 @@ class WorkerRegistry:
             return True
         return any(Path(m).stem == model_id for m in rec.available_models)
 
+    def get_worker(self, worker_id: str) -> Optional[WorkerRecord]:
+        now = time.monotonic()
+        with self._lock:
+            rec = self._workers.get(worker_id)
+            if rec is None:
+                return None
+            if self._stale_timeout_sec > 0.0 and (now - rec.last_heartbeat) > self._stale_timeout_sec:
+                return None
+            return rec
+
     def list_live_workers(self, model_id: Optional[str] = None) -> List[WorkerRecord]:
         now = time.monotonic()
         with self._lock:
