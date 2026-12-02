@@ -170,6 +170,22 @@ Bind workers to `0.0.0.0` and advertise each machine's reachable LAN IP so peers
 
 ---
 
+## Multi-Laptop Operational & Troubleshooting Notes
+
+1. **Single Connected Passive DHT Overlay Required (`k + m` Peers):**
+   - All passive storage peers (`k + m`) must belong to one connected Kademlia DHT overlay (start only one genesis `reed-solomon` node with `main.py seed` and join remaining peers with `main.py peer --seeds <genesis_host:port>`). After all peers are joined, passing any 2+ endpoints to `--passive-seeds` gives active nodes redundant entry points without split-brain `Insufficient passive peers` errors.
+2. **Level-1 Hybrid In-RAM Tail Fallback When Passive Storage Is Degraded:**
+   - Even if passive uploads fail throughout a prompt (so `0` segments reach `rs_p2p`), non-tail upstream workers keep unflushed/failed boundary activations in RAM (bounded at `64 MiB`, inline `FlushCheckpoint` RPC limit `32 MiB`). If a downstream stage crashes mid-prompt while its upstream stage survives, `CentralServer` swaps in a standby (or re-slices), pulls the contiguous in-RAM tail via `FlushCheckpoint`, rebuilds the replacement stage (`segments=0, inline_tail=<N> tok`) without resetting healthy upstream KV caches, and resumes generation seamlessly. If the upstream stage itself failed or the inline limit is exceeded, Level-3 `H_0` Gateway prefill replay handles recovery.
+3. **Cross-Laptop `connect() timed out` Diagnostics:**
+   - Confirm current LAN IP (`ipconfig getifaddr en0` on macOS, `hostname -I` on Linux), verify listener (`lsof -nP -iTCP:50050 -sTCP:LISTEN`), and test connectivity from the worker machine (`ping <server_ip>` and `nc -vz -w 3 <server_ip> 50050`).
+   - On macOS, ensure Python (`.venv/bin/python`) is allowed under **System Settings → Network → Firewall** and **Privacy & Security → Local Network**.
+   - Note: `GRPC_CHANNEL_OPTIONS` in `src/opengp_mesh/common/config.py` currently sets `("grpc.min_reconnect_backoff_ms", 200)`, which caps gRPC's per-attempt `connect()` timeout at ~200 ms on slow Wi-Fi handshakes.
+4. **Known Observability Polish Items (Pending):**
+   - When passive storage has `< k + m` reachable peers, async checkpoint retries log full warnings across all candidate relays every `--checkpoint-interval` tokens (no failure cooldown yet; active inference continues unaffected).
+   - When a downstream worker dies mid-prompt, its upstream peer logs the initial `UNAVAILABLE` traceback before failover updates `next_peer_endpoint`.
+
+---
+
 ## Tests
 ```bash
 .venv/bin/python -m pytest -v
