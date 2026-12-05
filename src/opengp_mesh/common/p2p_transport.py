@@ -340,6 +340,59 @@ _UNARY_RPC_SPECS: Dict[str, _UnarySpec] = {
 }
 
 
+class _CircuitRegistryShim:
+    """Dict-like shim preventing py-libp2p 0.8.3 _active_relays peer-ID collisions."""
+
+    def __init__(self, live_circuits: Dict[Tuple[int, int], Tuple[Any, Any]]) -> None:
+        self._live_circuits = live_circuits
+
+    def __setitem__(self, _key: Any, _value: Any) -> None:
+        return None
+
+    def __contains__(self, _key: Any) -> bool:
+        return False
+
+    def values(self) -> List[Tuple[Any, Any]]:
+        return list(self._live_circuits.values())
+
+    def clear(self) -> None:
+        self._live_circuits.clear()
+
+
+class _SafeCircuitV2Protocol(CircuitV2Protocol):
+    """CircuitV2Protocol subclass isolating teardown to each circuit's own stream pair."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._live_circuits: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
+        self._active_relays = _CircuitRegistryShim(self._live_circuits)  # type: ignore[assignment]
+
+    async def _relay_data(
+        self,
+        src_stream: Any,
+        dst_stream: Any,
+        peer_id: Any,
+        deadline: Optional[float] = None,
+        circuit_data_limit: Optional[List[int]] = None,
+    ) -> None:
+        a, b = id(src_stream), id(dst_stream)
+        pair_key = (a, b) if a <= b else (b, a)
+        self._live_circuits[pair_key] = (src_stream, dst_stream)
+        try:
+            await super()._relay_data(
+                src_stream,
+                dst_stream,
+                peer_id,
+                deadline=deadline,
+                circuit_data_limit=circuit_data_limit,
+            )
+        finally:
+            self._live_circuits.pop(pair_key, None)
+            with trio.CancelScope(shield=True):
+                await self._close_stream(src_stream)
+                await self._close_stream(dst_stream)
+
+
 class ActiveP2PNode:
     """Manages one py-libp2p Host with TLS 1.3, Circuit Relay v2, DCUtR, AutoNAT, and /opengp/active/1.0.0."""
 
@@ -595,6 +648,17 @@ class ActiveP2PNode:
             nursery.start_soon(_sender)
             await trio.to_thread.run_sync(_producer)
 
+    async def _purge_closed_connections_async(self, pid: ID) -> None:
+        """Purge stale closed Swarm connections so BasicHost.connect() won't short-circuit."""
+        if self._host is None or self._has_live_connection(self._host, pid):
+            return
+        try:
+            conns = self._host.get_network().get_connections(pid)
+        except Exception:
+            conns = []
+        if conns:
+            await self._disconnect_quietly(pid)
+
     async def _connect_multiaddr_async(self, addr_str: str) -> ID:
         assert self._host is not None
         ma = multiaddr.Multiaddr(addr_str)
@@ -609,10 +673,12 @@ class ActiveP2PNode:
                     f"Peer {target_id} is not connected to coordinator relay {self._peer_id}",
                 )
             if not self._has_live_connection(self._host, relay_pinfo.peer_id):
+                await self._purge_closed_connections_async(relay_pinfo.peer_id)
                 await self._host.connect(relay_pinfo)
             peerstore = self._host.get_peerstore()
             peerstore.add_addrs(target_id, [ma], ttl=3600)
             if not self._has_live_connection(self._host, target_id):
+                await self._purge_closed_connections_async(target_id)
                 await self._circuit_transport.dial(ma)
             return target_id
 
@@ -621,6 +687,7 @@ class ActiveP2PNode:
         if str(target_id) == self._peer_id:
             raise TransportError("INVALID_ARGUMENT", "Cannot dial own peer_id")
         if not self._has_live_connection(self._host, target_id):
+            await self._purge_closed_connections_async(target_id)
             peerstore = self._host.get_peerstore()
             try:
                 peerstore.clear_addrs(target_id)
@@ -686,6 +753,7 @@ class ActiveP2PNode:
         relay_ma = multiaddr.Multiaddr(relay_addr_str)
         relay_pinfo = info_from_p2p_addr(relay_ma)
         if not self._has_live_connection(self._host, relay_pinfo.peer_id):
+            await self._purge_closed_connections_async(relay_pinfo.peer_id)
             await self._host.connect(relay_pinfo)
 
         circuit_addr = f"{relay_addr_str}/p2p-circuit/p2p/{self._peer_id}"
@@ -747,7 +815,7 @@ class ActiveP2PNode:
                 max_circuit_duration=limits.duration,
                 max_circuit_bytes=limits.data,
             )
-            relay_protocol = CircuitV2Protocol(host, limits=limits, allow_hop=allow_hop)
+            relay_protocol = _SafeCircuitV2Protocol(host, limits=limits, allow_hop=allow_hop)
             circuit_transport = CircuitV2Transport(host, relay_protocol, relay_config)
 
             dcutr = DCUtRProtocol(host) if self.config.enable_dcutr else None

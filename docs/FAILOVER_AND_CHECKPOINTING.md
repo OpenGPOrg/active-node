@@ -20,11 +20,11 @@ Milestone 4 adds optional, lazy-loaded **Reed-Solomon passive checkpointing** (b
 ```mermaid
 flowchart LR
     AW["Active Worker Stage (Non-Tail)"] -->|"record_packet(out_pkt)"| BUF["CheckpointManager\nPending Buffer + Single-Thread Pool"]
-    BUF -->|"Flush on Prefill (seg 0) or\nevery checkpoint_interval decode tokens"| CLI["rs_p2p.ActiveNodeClient\n(Kademlia Client Mode, port=0)"]
-    CLI -->|"Random 160-bit DHT Lookup +\nStoreCheckpoint RPC"| RELAY["Random PassivePeerServer\n(Kademlia Server Mode)"]
+    BUF -->|"Flush on Prefill (seg 0) or\nevery checkpoint_interval decode tokens"| CLI["rs_p2p.ActiveNodeClient\n(DHTMode.CLIENT, port=-1)"]
+    CLI -->|"StoreCheckpoint RPC\n(/opengp/storage/1.0.0, libp2p-TLS)"| RELAY["Random PassivePeerServer\n(DHTMode.SERVER)"]
     RELAY -->|"Store Chunk #0 Locally\nRS Encode (k, m) via zfec"| DISK0["Local DiskStorage"]
-    RELAY -->|"Parallel StoreChunk RPCs\n(XOR-Closest Peers + Failover)"| PEERS["k+m-1 Remote Passive Peers"]
-    RELAY -->|"Publish Manifest"| DHT["Kademlia DHT storage_index"]
+    RELAY -->|"Parallel StoreChunk RPCs\n(XOR-Ordered Peers + Failover)"| PEERS["k+m-1 Remote Passive Peers\n(Direct or Circuit Relay v2)"]
+    RELAY -->|"Publish Validated Manifest"| DHT["KadDHT /storage_index/"]
 ```
 
 ### Buffering, Batching & Metadata ([passive_store.py](../src/opengp_mesh/common/passive_store.py#L237-L440))
@@ -133,3 +133,4 @@ flowchart TD
     - On **Level 3** (including when Stage 0 itself failed and moved to another worker), `_restore_activations_locked()` resets all stages and returns empty `resume_h_last = b""`. `CentralServer` starts `RunPrompt` on the new Stage 0 with `resume_generated_token_ids=gen_ids` and `resume_h_last=b""`, causing Stage 0's `Gateway` to call `build_h0_packet(prompt_tokens + gen_ids)` and run a single batched prefill!
   - In both cases, Stage 0 silently replays `RespondingEngine.decode_token(tid)` across `resume_generated_token_ids` so partial multi-byte UTF-8 state in `Detokenizer` stays aligned without re-streaming old tokens.
 - **Audit Events (`CentralServer.failover_events`):** Each recovery appends a structured dictionary recording `session_id`, `prompt_index`, `step_id`, `target_n_past`, `strategy` (`"standby"` / `"rejoin"` / `"reslice"`), `recovery_level` (`1`, `2`, or `3`), `dead_workers`, `wait_elapsed_sec`, and `new_stages`.
+- **Transport Independence (`--transport grpc|p2p`):** Both `--gateway-mode server` and `--gateway-mode worker` failover cascades, hybrid in-RAM tail recovery, and Level-1/Level-2/Level-3 `rs_p2p` restoration operate identically over `--transport grpc` and `--transport p2p` (including when both active workers and passive storage peers connect strictly through Circuit Relay v2 `/p2p-circuit` multiaddrs).

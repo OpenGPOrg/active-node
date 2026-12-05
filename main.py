@@ -693,7 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--passive-seeds",
         action="append",
         default=None,
-        help="Passive storage seed endpoint(s) host:port (repeatable or comma-separated); omit to run without passive storage (default: OFF)",
+        help="Passive storage seed py-libp2p multiaddr(s) (e.g. /ip4/.../tcp/.../p2p/<peer_id>, repeatable or comma-separated); omit to run without passive storage (default: OFF)",
     )
     sp.add_argument("--rs-k", type=int, default=DEFAULT_RS_K, help="Reed-Solomon data shards k (default: 4)")
     sp.add_argument("--rs-m", type=int, default=DEFAULT_RS_M, help="Reed-Solomon parity shards m (default: 2)")
