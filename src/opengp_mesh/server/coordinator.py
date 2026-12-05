@@ -20,22 +20,24 @@ from ..common.config import (
     DEFAULT_FAILOVER_WAIT_SEC,
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_SERVER_PORT,
+    DEFAULT_TRANSPORT,
     DEFAULT_WORKER_STALE_TIMEOUT_SEC,
     FLUSH_TIMEOUT_SEC,
     FORWARD_TIMEOUT_SEC,
-    GRPC_CHANNEL_OPTIONS,
     GRPC_SERVER_OPTIONS,
     INSPECT_TIMEOUT_SEC,
     RESET_TIMEOUT_SEC,
     RESTORE_TIMEOUT_SEC,
     RUN_PROMPT_TIMEOUT_SEC,
     STATE_TIMEOUT_SEC,
+    VALID_TRANSPORTS,
 )
 from ..common.gateway import Gateway
 from ..common.layer_planner import LayerPlanner
 from ..common.models import (
     HardwareInfo,
     ModelInfo,
+    PeerTarget,
     PromptResult,
     SamplingParams,
     StageAssignment,
@@ -44,6 +46,14 @@ from ..common.models import (
 )
 from ..common.native import load_opengp_native
 from ..common.passive_store import PassiveStorageConfig
+from ..common.transport import (
+    GrpcTlsConfig,
+    GrpcWorkerClientPool,
+    TransportError,
+    WorkerClient,
+    WorkerClientPool,
+    bind_coordinator_server_port,
+)
 from ..proto import active_mesh_pb2 as pb2
 from ..proto import active_mesh_pb2_grpc as pb2_grpc
 from .registry import WorkerRegistry
@@ -66,6 +76,16 @@ class _StageProbe:
     cached_tail_vec: bytes = b""
     d_model: int = 0
     error: str = ""
+    peer_id: str = ""
+    peer_addrs: List[str] = field(default_factory=list)
+
+    @property
+    def target(self) -> PeerTarget:
+        return PeerTarget(
+            endpoint=self.endpoint,
+            peer_id=self.peer_id,
+            peer_addrs=tuple(self.peer_addrs),
+        )
 
 
 @dataclass
@@ -112,29 +132,38 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
     def RegisterWorker(
         self, request: pb2.RegisterWorkerRequest, context: grpc.ServicerContext
     ) -> pb2.RegisterWorkerResponse:
-        if not request.worker_id or not request.endpoint:
+        if not request.worker_id or (not request.endpoint and not request.peer_id):
             return pb2.RegisterWorkerResponse(
                 ok=False,
-                error="worker_id and endpoint are required",
+                error="worker_id and endpoint (or peer_id) are required",
             )
         hw = HardwareInfo.from_proto(request.hardware)
+        peer_addrs = list(request.peer_addrs)
         self._owner.registry.register(
             worker_id=request.worker_id,
             endpoint=request.endpoint,
             hardware=hw,
             available_models=list(request.available_models),
+            peer_id=request.peer_id,
+            peer_addrs=peer_addrs,
         )
         logger.info(
             "Registered worker [%s] at %s (%s, models=%s)",
             request.worker_id,
-            request.endpoint,
+            request.endpoint or request.peer_id,
             hw.device_name,
             list(request.available_models),
         )
-        self._owner.on_worker_registered(request.worker_id, request.endpoint)
+        self._owner.on_worker_registered(
+            request.worker_id,
+            request.endpoint,
+            peer_id=request.peer_id,
+        )
         return pb2.RegisterWorkerResponse(
             ok=True,
             heartbeat_interval_sec=self._owner.heartbeat_interval_sec,
+            transport_mode=self._owner.transport,
+            p2p_relay_addrs=self._owner.p2p_relay_addrs,
         )
 
     def Heartbeat(
@@ -144,6 +173,7 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
             worker_id=request.worker_id,
             active_session_id=request.active_session_id,
             vram_used_bytes=int(request.vram_used_bytes),
+            peer_addrs=list(request.peer_addrs),
         )
         return pb2.HeartbeatResponse(
             ok=ok,
@@ -178,12 +208,27 @@ class CentralServer:
         passive_config: Optional[PassiveStorageConfig] = None,
         failover_policy: Optional[str] = None,
         failover_wait_sec: float = DEFAULT_FAILOVER_WAIT_SEC,
+        transport: str = DEFAULT_TRANSPORT,
+        tls_config: Optional[GrpcTlsConfig] = None,
+        worker_transport: Optional[WorkerClientPool] = None,
     ) -> None:
         self.host = host
         self.port = int(port)
         self.gateway_mode = gateway_mode.strip().lower()
         if self.gateway_mode not in ("server", "worker"):
             raise ValueError(f"Unsupported gateway_mode '{gateway_mode}'; expected 'server' or 'worker'")
+
+        self.transport = (transport or DEFAULT_TRANSPORT).strip().lower()
+        if self.transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported transport '{transport}'; expected one of {VALID_TRANSPORTS}"
+            )
+        if self.transport == "p2p" and worker_transport is None:
+            raise NotImplementedError("P2PWorkerTransport is implemented in Phase 4")
+
+        self.tls_config = tls_config
+        if self.tls_config is not None and self.tls_config.is_active():
+            self.tls_config.build_server_credentials()
 
         self.heartbeat_interval_sec = float(heartbeat_interval_sec)
         self.lm_head_device = lm_head_device
@@ -227,10 +272,8 @@ class CentralServer:
         self._server: Optional[grpc.Server] = None
         self._is_running = False
 
-        self._stub_lock = threading.Lock()
         self._batch_lock = threading.Lock()
-        self._channels: Dict[str, grpc.Channel] = {}
-        self._stubs: Dict[str, pb2_grpc.ActiveWorkerServiceStub] = {}
+        self._worker_transport: WorkerClientPool = worker_transport or GrpcWorkerClientPool()
 
         self.session_id: str = ""
         self.model_info: Optional[ModelInfo] = None
@@ -245,9 +288,14 @@ class CentralServer:
         self._last_max_active_workers: Optional[int] = None
         self._gateway: Optional[Gateway] = None
 
+    @property
+    def p2p_relay_addrs(self) -> List[str]:
+        return self._worker_transport.p2p_relay_addrs
+
     def start(self) -> None:
         if self._is_running:
             return
+        self._worker_transport.start()
         self._server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=self.max_workers),
             options=GRPC_SERVER_OPTIONS,
@@ -256,9 +304,14 @@ class CentralServer:
             _CoordinatorServicer(self),
             self._server,
         )
-        bound_port = self._server.add_insecure_port(f"{self.host}:{self.port}")
+        bound_port = bind_coordinator_server_port(
+            self._server,
+            f"{self.host}:{self.port}",
+            tls_config=self.tls_config,
+        )
         if bound_port == 0:
             self._server = None
+            self._worker_transport.stop(grace=0.0)
             raise RuntimeError(f"Failed to bind CentralServer gRPC port on {self.host}:{self.port}")
 
         self.port = bound_port
@@ -272,37 +325,26 @@ class CentralServer:
             if self.passive_config.enabled
             else "OFF"
         )
+        tls_active = bool(self.tls_config is not None and self.tls_config.is_active())
         logger.info(
-            "CentralServer listening on %s:%d (gateway_mode=%s, model_id=%s, passive=%s, "
-            "failover=%s, failover_wait=%.1fs)",
+            "CentralServer listening on %s:%d (gateway_mode=%s, transport=%s, tls=%s, model_id=%s, "
+            "passive=%s, failover=%s, failover_wait=%.1fs)",
             self.host,
             self.port,
             self.gateway_mode,
+            self.transport,
+            "ON" if tls_active else "OFF",
             self.model_id,
             passive_desc,
             self.failover_policy,
             self.failover_wait_sec,
         )
 
-    def _get_worker_stub(self, endpoint: str) -> pb2_grpc.ActiveWorkerServiceStub:
-        with self._stub_lock:
-            stub = self._stubs.get(endpoint)
-            if stub is None:
-                ch = grpc.insecure_channel(endpoint, options=GRPC_CHANNEL_OPTIONS)
-                stub = pb2_grpc.ActiveWorkerServiceStub(ch)
-                self._channels[endpoint] = ch
-                self._stubs[endpoint] = stub
-            return stub
+    def _get_worker_client(self, target: PeerTarget) -> WorkerClient:
+        return self._worker_transport.get_client(target)
 
-    def _reset_worker_stub(self, endpoint: str) -> None:
-        with self._stub_lock:
-            self._stubs.pop(endpoint, None)
-            ch = self._channels.pop(endpoint, None)
-            if ch is not None:
-                try:
-                    ch.close()
-                except Exception:
-                    pass
+    def _reset_worker_client(self, target: PeerTarget) -> None:
+        self._worker_transport.reset_client(target)
 
     def _inspect_target_model(self, workers: List[WorkerRecord]) -> ModelInfo:
         if self.gateway_mode == "server":
@@ -315,8 +357,8 @@ class CentralServer:
         errors: List[str] = []
         for w in workers:
             try:
-                stub = self._get_worker_stub(w.endpoint)
-                resp = stub.InspectModel(
+                client = self._get_worker_client(w.target)
+                resp = client.inspect_model(
                     pb2.InspectModelRequest(model_id=self.model_id),
                     timeout=INSPECT_TIMEOUT_SEC,
                 )
@@ -338,8 +380,8 @@ class CentralServer:
         activation_dtype: str,
         vram_utilization: float,
     ) -> pb2.AssignStageResponse:
-        self._reset_worker_stub(stage.endpoint)
-        stub = self._get_worker_stub(stage.endpoint)
+        self._reset_worker_client(stage.target)
+        client = self._get_worker_client(stage.target)
         req = pb2.AssignStageRequest(
             session_id=session_id,
             model_id=self.model_id,
@@ -354,8 +396,10 @@ class CentralServer:
             activation_dtype=activation_dtype,
             vram_utilization=float(vram_utilization),
             passive_storage=self.passive_config.to_proto(),
+            next_peer_id=stage.next_peer_id,
+            next_peer_addrs=stage.next_peer_addrs,
         )
-        return stub.AssignStage(req, timeout=ASSIGN_TIMEOUT_SEC)
+        return client.assign_stage(req, timeout=ASSIGN_TIMEOUT_SEC)
 
     def _assign_workers_locked(
         self,
@@ -409,7 +453,7 @@ class CentralServer:
             for idx in responses:
                 stage = assignments[idx]
                 try:
-                    self._get_worker_stub(stage.endpoint).UnloadStage(
+                    self._get_worker_client(stage.target).unload_stage(
                         pb2.UnloadStageRequest(session_id=session_id),
                         timeout=RESET_TIMEOUT_SEC,
                     )
@@ -492,7 +536,9 @@ class CentralServer:
             self.session_id,
         )
 
-    def on_worker_registered(self, worker_id: str, endpoint: str) -> None:
+    def on_worker_registered(
+        self, worker_id: str, endpoint: str, peer_id: str = ""
+    ) -> None:
         if not self._is_running:
             return
         if not any(stage.worker_id == worker_id for stage in list(self.assignments)):
@@ -509,12 +555,13 @@ class CentralServer:
                 if rec is None:
                     return
                 try:
-                    if rec.endpoint == stage.endpoint:
+                    same_target = rec.endpoint == stage.endpoint and rec.peer_id == stage.peer_id
+                    if same_target:
                         if rec.active_session_id != self.session_id:
                             self._rehydrate_stage_locked(stage)
                     else:
-                        self._reset_worker_stub(stage.endpoint)
-                        self._reset_worker_stub(rec.endpoint)
+                        self._reset_worker_client(stage.target)
+                        self._reset_worker_client(rec.target)
                         workers = self.registry.list_live_workers(model_id=self.model_id)
                         selected = _select_active_workers(
                             workers,
@@ -526,7 +573,7 @@ class CentralServer:
                             logger.info(
                                 "Worker [%s] rejoined on new endpoint %s — refreshing pipeline",
                                 worker_id,
-                                rec.endpoint,
+                                rec.endpoint or rec.peer_id,
                             )
                             self._assign_workers_locked(
                                 workers=selected,
@@ -556,7 +603,8 @@ class CentralServer:
 
         records = {s.worker_id: self.registry.get_worker(s.worker_id) for s in stages}
         if any(
-            (rec := records.get(s.worker_id)) is not None and rec.endpoint != s.endpoint
+            (rec := records.get(s.worker_id)) is not None
+            and (rec.endpoint != s.endpoint or rec.peer_id != s.peer_id)
             for s in stages
         ):
             workers = self.registry.list_live_workers(model_id=self.model_id)
@@ -640,7 +688,7 @@ class CentralServer:
         with futures.ThreadPoolExecutor(max_workers=len(self.assignments)) as pool:
             future_map = {
                 pool.submit(
-                    self._get_worker_stub(stage.endpoint).ResetSession,
+                    self._get_worker_client(stage.target).reset_session,
                     req,
                     timeout=RESET_TIMEOUT_SEC,
                 ): stage
@@ -652,32 +700,32 @@ class CentralServer:
                     resp = fut.result()
                     if not resp.ok:
                         errors.append(f"{stage.worker_id}: {resp.error}")
-                except grpc.RpcError as exc:
-                    if exc.code() == grpc.StatusCode.UNAVAILABLE:
-                        self._reset_worker_stub(stage.endpoint)
+                except TransportError as exc:
+                    if exc.is_unavailable:
+                        self._reset_worker_client(stage.target)
                     errors.append(f"{stage.worker_id}: {exc}")
                 except Exception as exc:
                     errors.append(f"{stage.worker_id}: {exc}")
         if errors:
             raise RuntimeError(f"ResetSession failed: {'; '.join(errors)}")
 
-    def _probe_worker_fresh(self, endpoint: str, old_session_id: str) -> bool:
+    def _probe_worker_fresh(self, target: PeerTarget, old_session_id: str) -> bool:
         try:
-            self._reset_worker_stub(endpoint)
-            stub = self._get_worker_stub(endpoint)
-            resp = stub.GetStageState(
+            self._reset_worker_client(target)
+            client = self._get_worker_client(target)
+            resp = client.get_stage_state(
                 pb2.StageStateRequest(session_id=old_session_id),
                 timeout=min(STATE_TIMEOUT_SEC, 3.0),
             )
             return bool(resp.ok)
         except Exception:
-            self._reset_worker_stub(endpoint)
+            self._reset_worker_client(target)
             return False
 
     def _probe_one_stage(self, stage: StageAssignment) -> _StageProbe:
         try:
-            stub = self._get_worker_stub(stage.endpoint)
-            resp = stub.GetStageState(
+            client = self._get_worker_client(stage.target)
+            resp = client.get_stage_state(
                 pb2.StageStateRequest(session_id=self.session_id),
                 timeout=STATE_TIMEOUT_SEC,
             )
@@ -691,6 +739,8 @@ class CentralServer:
                     last_step_id=int(resp.last_step_id),
                     cached_tail_vec=bytes(resp.cached_tail_vec),
                     d_model=int(resp.d_model),
+                    peer_id=stage.peer_id,
+                    peer_addrs=list(stage.peer_addrs),
                 )
             return _StageProbe(
                 stage_index=stage.stage_index,
@@ -700,15 +750,19 @@ class CentralServer:
                 n_past=int(resp.n_past),
                 last_step_id=int(resp.last_step_id),
                 error=resp.error or f"session={resp.session_id!r}",
+                peer_id=stage.peer_id,
+                peer_addrs=list(stage.peer_addrs),
             )
         except Exception as exc:
-            self._reset_worker_stub(stage.endpoint)
+            self._reset_worker_client(stage.target)
             return _StageProbe(
                 stage_index=stage.stage_index,
                 worker_id=stage.worker_id,
                 endpoint=stage.endpoint,
                 status="dead",
                 error=str(exc),
+                peer_id=stage.peer_id,
+                peer_addrs=list(stage.peer_addrs),
             )
 
     def _probe_stages_locked(self) -> List[_StageProbe]:
@@ -723,20 +777,22 @@ class CentralServer:
         return [r for r in results if r is not None]
 
     def _update_stage_next_peer_locked(self, stage: StageAssignment) -> None:
-        stub = self._get_worker_stub(stage.endpoint)
+        client = self._get_worker_client(stage.target)
         req = pb2.UpdateNextPeerRequest(
             session_id=self.session_id,
             next_peer_endpoint=stage.next_peer_endpoint,
             is_tail=stage.is_tail,
+            next_peer_id=stage.next_peer_id,
+            next_peer_addrs=stage.next_peer_addrs,
         )
         try:
-            resp = stub.UpdateNextPeer(req, timeout=RESET_TIMEOUT_SEC)
-        except grpc.RpcError as exc:
-            if exc.code() != grpc.StatusCode.UNAVAILABLE:
+            resp = client.update_next_peer(req, timeout=RESET_TIMEOUT_SEC)
+        except TransportError as exc:
+            if not exc.is_unavailable:
                 raise
-            self._reset_worker_stub(stage.endpoint)
-            stub = self._get_worker_stub(stage.endpoint)
-            resp = stub.UpdateNextPeer(req, timeout=RESET_TIMEOUT_SEC)
+            self._reset_worker_client(stage.target)
+            client = self._get_worker_client(stage.target)
+            resp = client.update_next_peer(req, timeout=RESET_TIMEOUT_SEC)
         if not resp.ok:
             raise RuntimeError(f"UpdateNextPeer failed on '{stage.worker_id}': {resp.error}")
 
@@ -773,7 +829,7 @@ class CentralServer:
             for st in stages:
                 if st.stage_index in responses:
                     try:
-                        self._get_worker_stub(st.endpoint).UnloadStage(
+                        self._get_worker_client(st.target).unload_stage(
                             pb2.UnloadStageRequest(session_id=self.session_id),
                             timeout=RESET_TIMEOUT_SEC,
                         )
@@ -803,11 +859,11 @@ class CentralServer:
         old_stages = list(self.assignments)
         failed_indices = sorted(i for i, p in enumerate(probes) if p.status != "alive_in_session")
 
-        # Fallback: also treat endpoint changes or stale prefix n_past as failed
+        # Fallback: also treat endpoint/peer_id changes or stale prefix n_past as failed
         if not failed_indices:
             for idx, st in enumerate(old_stages):
                 rec = self.registry.get_worker(st.worker_id)
-                if rec is not None and rec.endpoint != st.endpoint:
+                if rec is not None and (rec.endpoint != st.endpoint or rec.peer_id != st.peer_id):
                     failed_indices.append(idx)
             if not failed_indices and target_n_past > 0:
                 for idx, p in enumerate(probes):
@@ -839,8 +895,12 @@ class CentralServer:
                 rejoined_indices.add(idx)
             elif (
                 rec is not None
-                and (rec.endpoint != st.endpoint or rec.registered_at >= probe_started_at)
-                and self._probe_worker_fresh(rec.endpoint, self.session_id)
+                and (
+                    rec.endpoint != st.endpoint
+                    or rec.peer_id != st.peer_id
+                    or rec.registered_at >= probe_started_at
+                )
+                and self._probe_worker_fresh(rec.target, self.session_id)
             ):
                 covered[idx] = rec
                 rejoined_indices.add(idx)
@@ -867,7 +927,7 @@ class CentralServer:
                     if w.worker_id not in surviving_active_ids
                     and w.worker_id not in dead_worker_ids
                     and w.worker_id not in already_used_ids
-                    and self._probe_worker_fresh(w.endpoint, self.session_id)
+                    and self._probe_worker_fresh(w.target, self.session_id)
                 ],
                 key=_worker_sort_key,
             )
@@ -908,8 +968,12 @@ class CentralServer:
                     rec = self.registry.get_worker(st.worker_id)
                     if (
                         rec is not None
-                        and (rec.registered_at >= probe_started_at or rec.endpoint != st.endpoint)
-                        and self._probe_worker_fresh(rec.endpoint, self.session_id)
+                        and (
+                            rec.registered_at >= probe_started_at
+                            or rec.endpoint != st.endpoint
+                            or rec.peer_id != st.peer_id
+                        )
+                        and self._probe_worker_fresh(rec.target, self.session_id)
                     ):
                         covered[idx] = rec
                         rejoined_indices.add(idx)
@@ -926,7 +990,7 @@ class CentralServer:
                             and w.worker_id not in dead_worker_ids
                             and w.worker_id not in already_used_ids
                             and w.registered_at >= probe_started_at
-                            and self._probe_worker_fresh(w.endpoint, self.session_id)
+                            and self._probe_worker_fresh(w.target, self.session_id)
                         ],
                         key=_worker_sort_key,
                     )
@@ -983,19 +1047,31 @@ class CentralServer:
                     n_resident_layers=st.n_resident_layers,
                     n_streamed_layers=st.n_streamed_layers,
                     active_backend=st.active_backend,
+                    peer_id=st.peer_id,
+                    peer_addrs=list(st.peer_addrs),
+                    next_peer_id=st.next_peer_id,
+                    next_peer_addrs=list(st.next_peer_addrs),
                 )
                 for st in old_stages
             ]
             for idx, rec in covered.items():
                 new_stages[idx].worker_id = rec.worker_id
                 new_stages[idx].endpoint = rec.endpoint
+                new_stages[idx].peer_id = rec.peer_id
+                new_stages[idx].peer_addrs = list(rec.peer_addrs)
 
             for idx in range(len(new_stages)):
                 is_tail = idx == (len(new_stages) - 1)
                 new_stages[idx].is_tail = is_tail
-                new_stages[idx].next_peer_endpoint = (
-                    "" if is_tail else new_stages[idx + 1].endpoint
-                )
+                if is_tail:
+                    new_stages[idx].next_peer_endpoint = ""
+                    new_stages[idx].next_peer_id = ""
+                    new_stages[idx].next_peer_addrs = []
+                else:
+                    nxt = new_stages[idx + 1]
+                    new_stages[idx].next_peer_endpoint = nxt.endpoint
+                    new_stages[idx].next_peer_id = nxt.peer_id
+                    new_stages[idx].next_peer_addrs = list(nxt.peer_addrs)
 
             replaced_indices = set(covered.keys())
             try:
@@ -1052,7 +1128,7 @@ class CentralServer:
         surviving_pool = [
             w
             for w in surviving_pool
-            if w.worker_id in alive_ids_in_session or self._probe_worker_fresh(w.endpoint, self.session_id)
+            if w.worker_id in alive_ids_in_session or self._probe_worker_fresh(w.target, self.session_id)
         ]
         if not surviving_pool:
             raise RuntimeError("Failover failed: 0 surviving workers remain to serve the pipeline")
@@ -1119,12 +1195,18 @@ class CentralServer:
                 n_resident_layers=st.n_resident_layers,
                 n_streamed_layers=st.n_streamed_layers,
                 active_backend=st.active_backend,
+                peer_id=st.peer_id,
+                peer_addrs=list(st.peer_addrs),
+                next_peer_id=st.next_peer_id,
+                next_peer_addrs=list(st.next_peer_addrs),
             )
             for st in old_stages[:anchor]
         ]
         if prefix_stages:
             prefix_stages[-1].is_tail = False
             prefix_stages[-1].next_peer_endpoint = new_suffix[0].endpoint
+            prefix_stages[-1].next_peer_id = new_suffix[0].peer_id
+            prefix_stages[-1].next_peer_addrs = list(new_suffix[0].peer_addrs)
             self._update_stage_next_peer_locked(prefix_stages[-1])
 
         self.assignments = prefix_stages + new_suffix
@@ -1147,7 +1229,7 @@ class CentralServer:
         req = pb2.ResetSessionRequest(session_id=self.session_id, propagate_downstream=False)
         for idx in indices:
             st = self.assignments[idx]
-            resp = self._get_worker_stub(st.endpoint).ResetSession(req, timeout=RESET_TIMEOUT_SEC)
+            resp = self._get_worker_client(st.target).reset_session(req, timeout=RESET_TIMEOUT_SEC)
             if not resp.ok:
                 raise RuntimeError(f"ResetSession failed on '{st.worker_id}': {resp.error}")
 
@@ -1183,7 +1265,7 @@ class CentralServer:
                 target_stage.worker_id,
             )
             try:
-                flush_resp = self._get_worker_stub(upstream_stage.endpoint).FlushCheckpoint(
+                flush_resp = self._get_worker_client(upstream_stage.target).flush_checkpoint(
                     pb2.FlushCheckpointRequest(session_id=self.session_id),
                     timeout=FLUSH_TIMEOUT_SEC,
                 )
@@ -1271,7 +1353,7 @@ class CentralServer:
                 propagate_downstream=need_propagate,
             )
             try:
-                restore_resp = self._get_worker_stub(target_stage.endpoint).RestoreStage(
+                restore_resp = self._get_worker_client(target_stage.target).restore_stage(
                     restore_req, timeout=RESTORE_TIMEOUT_SEC
                 )
             except Exception as exc:
@@ -1333,7 +1415,7 @@ class CentralServer:
                 final_norm_applied=False,
             )
             try:
-                fwd_resp = self._get_worker_stub(next_stage.endpoint).ForwardActivation(
+                fwd_resp = self._get_worker_client(next_stage.target).forward_activation(
                     step_pkt, timeout=FORWARD_TIMEOUT_SEC
                 )
             except Exception as exc:
@@ -1412,7 +1494,7 @@ class CentralServer:
                 step_id=int(step_id),
                 dtype=self._activation_dtype,
             )
-            resp = self._get_worker_stub(self.assignments[0].endpoint).ForwardActivation(
+            resp = self._get_worker_client(self.assignments[0].target).forward_activation(
                 msg, timeout=FORWARD_TIMEOUT_SEC
             )
             if not resp.ok:
@@ -1511,8 +1593,8 @@ class CentralServer:
             failover_count = [0]
 
             def forward_fn(pkt: object, step_id: int) -> Tuple[bytes, List[StageTelemetry]]:
-                ep = self.assignments[0].endpoint
-                stub = self._get_worker_stub(ep)
+                target = self.assignments[0].target
+                client = self._get_worker_client(target)
                 msg = packet_to_proto(
                     pkt,
                     session_id=self.session_id,
@@ -1520,13 +1602,13 @@ class CentralServer:
                     dtype=self._activation_dtype,
                 )
                 try:
-                    resp = stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
-                except grpc.RpcError as exc:
-                    if exc.code() != grpc.StatusCode.UNAVAILABLE:
+                    resp = client.forward_activation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                except TransportError as exc:
+                    if not exc.is_unavailable:
                         raise
-                    self._reset_worker_stub(ep)
-                    stub = self._get_worker_stub(ep)
-                    resp = stub.ForwardActivation(msg, timeout=FORWARD_TIMEOUT_SEC)
+                    self._reset_worker_client(target)
+                    client = self._get_worker_client(target)
+                    resp = client.forward_activation(msg, timeout=FORWARD_TIMEOUT_SEC)
 
                 if not resp.ok:
                     raise RuntimeError(f"ForwardActivation failed: {resp.error}")
@@ -1576,8 +1658,8 @@ class CentralServer:
 
         max_attempts = 4 if self.failover_policy != "off" else 2
         for attempt in range(max_attempts):
-            stage0_endpoint = self.assignments[0].endpoint
-            stage0_stub = self._get_worker_stub(stage0_endpoint)
+            stage0_target = self.assignments[0].target
+            stage0_client = self._get_worker_client(stage0_target)
             req = pb2.RunPromptRequest(
                 session_id=self.session_id,
                 prompt=prompt,
@@ -1589,7 +1671,7 @@ class CentralServer:
                 resume_h_last=resume_h_last,
             )
             try:
-                for chunk in stage0_stub.RunPrompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
+                for chunk in stage0_client.run_prompt(req, timeout=RUN_PROMPT_TIMEOUT_SEC):
                     if chunk.error:
                         raise RuntimeError(f"Worker RunPrompt failed: {chunk.error}")
                     if not chunk.is_final:
@@ -1605,7 +1687,7 @@ class CentralServer:
                         final_chunk = chunk
                 break
             except Exception as exc:
-                is_unavail = isinstance(exc, grpc.RpcError) and exc.code() == grpc.StatusCode.UNAVAILABLE
+                is_unavail = isinstance(exc, TransportError) and exc.is_unavailable
                 if self.failover_policy == "off":
                     if (
                         attempt == 0
@@ -1613,7 +1695,7 @@ class CentralServer:
                         and not pieces
                         and not gen_ids
                     ):
-                        self._reset_worker_stub(stage0_endpoint)
+                        self._reset_worker_client(stage0_target)
                         continue
                     raise
 
@@ -1704,6 +1786,8 @@ class CentralServer:
                 available_models=w.available_models,
                 active_session_id=w.active_session_id,
                 vram_used_bytes=w.vram_used_bytes,
+                peer_id=w.peer_id,
+                peer_addrs=w.peer_addrs,
             )
             for w in sorted(workers, key=lambda rec: rec.worker_id)
         ]
@@ -1721,6 +1805,10 @@ class CentralServer:
                 n_resident_layers=st.n_resident_layers,
                 n_streamed_layers=st.n_streamed_layers,
                 active_backend=st.active_backend,
+                peer_id=st.peer_id,
+                peer_addrs=st.peer_addrs,
+                next_peer_id=st.next_peer_id,
+                next_peer_addrs=st.next_peer_addrs,
             )
             for st in stages
         ]
@@ -1736,6 +1824,8 @@ class CentralServer:
             passive_storage=self.passive_config.to_proto(),
             failover_policy=self.failover_policy,
             failover_wait_sec=self.failover_wait_sec,
+            transport_mode=self.transport,
+            p2p_relay_addrs=self.p2p_relay_addrs,
         )
 
     def handle_submit_batch(
@@ -1853,7 +1943,7 @@ class CentralServer:
                 req = pb2.UnloadStageRequest(session_id=self.session_id)
                 for stage in self.assignments:
                     try:
-                        self._get_worker_stub(stage.endpoint).UnloadStage(
+                        self._get_worker_client(stage.target).unload_stage(
                             req, timeout=RESET_TIMEOUT_SEC
                         )
                     except Exception:
@@ -1876,14 +1966,7 @@ class CentralServer:
         except Exception:
             pass
 
-        with self._stub_lock:
-            for ch in self._channels.values():
-                try:
-                    ch.close()
-                except Exception:
-                    pass
-            self._channels.clear()
-            self._stubs.clear()
+        self._worker_transport.stop(grace=grace)
 
         if self._server is not None:
             stop_ev = self._server.stop(grace)

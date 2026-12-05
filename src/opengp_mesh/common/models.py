@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from ..proto import active_mesh_pb2 as pb2
 
@@ -182,6 +182,21 @@ class ModelInfo:
         )
 
 
+@dataclass(frozen=True)
+class PeerTarget:
+    endpoint: str = ""
+    peer_id: str = ""
+    peer_addrs: Tuple[str, ...] = ()
+
+    @property
+    def key(self) -> str:
+        return self.peer_id or self.endpoint
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.endpoint and not self.peer_id
+
+
 @dataclass
 class WorkerRecord:
     worker_id: str
@@ -192,6 +207,16 @@ class WorkerRecord:
     last_heartbeat: float = 0.0
     active_session_id: str = ""
     vram_used_bytes: int = 0
+    peer_id: str = ""
+    peer_addrs: List[str] = field(default_factory=list)
+
+    @property
+    def target(self) -> PeerTarget:
+        return PeerTarget(
+            endpoint=self.endpoint,
+            peer_id=self.peer_id,
+            peer_addrs=tuple(self.peer_addrs),
+        )
 
 
 @dataclass
@@ -209,6 +234,26 @@ class StageAssignment:
     n_resident_layers: int = 0
     n_streamed_layers: int = 0
     active_backend: str = ""
+    peer_id: str = ""
+    peer_addrs: List[str] = field(default_factory=list)
+    next_peer_id: str = ""
+    next_peer_addrs: List[str] = field(default_factory=list)
+
+    @property
+    def target(self) -> PeerTarget:
+        return PeerTarget(
+            endpoint=self.endpoint,
+            peer_id=self.peer_id,
+            peer_addrs=tuple(self.peer_addrs),
+        )
+
+    @property
+    def next_peer_target(self) -> PeerTarget:
+        return PeerTarget(
+            endpoint=self.next_peer_endpoint,
+            peer_id=self.next_peer_id,
+            peer_addrs=tuple(self.next_peer_addrs),
+        )
 
 
 @dataclass

@@ -16,13 +16,17 @@ GRPC_CHANNEL_OPTIONS = [
     ("grpc.max_send_message_length", GRPC_MAX_MESSAGE_LENGTH),
     ("grpc.max_receive_message_length", GRPC_MAX_MESSAGE_LENGTH),
     ("grpc.use_local_subchannel_pool", 1),
-    ("grpc.initial_reconnect_backoff_ms", 200),
-    ("grpc.min_reconnect_backoff_ms", 200),
-    ("grpc.max_reconnect_backoff_ms", 2000),
+    ("grpc.initial_reconnect_backoff_ms", 500),
+    ("grpc.min_reconnect_backoff_ms", 5000),
+    ("grpc.max_reconnect_backoff_ms", 10000),
     ("grpc.keepalive_time_ms", 30000),
     ("grpc.keepalive_timeout_ms", 10000),
     ("grpc.keepalive_permit_without_calls", 1),
 ]
+
+VALID_TRANSPORTS = ("grpc", "p2p")
+DEFAULT_TRANSPORT = "grpc"
+P2P_ACTIVE_PROTOCOL = "/opengp/active/1.0.0"
 
 DEFAULT_SERVER_PORT = 50050
 DEFAULT_WORKER_PORT = 50051

@@ -7,27 +7,26 @@ import logging
 import queue
 import threading
 import time
-from concurrent import futures
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 import grpc
 
 from ..common.activation_wire import packet_to_proto, proto_to_packet
 from ..common.config import (
-    ASSIGN_TIMEOUT_SEC,
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
+    DEFAULT_TRANSPORT,
     DEFAULT_WORKER_PORT,
     FLUSH_TIMEOUT_SEC,
     FORWARD_TIMEOUT_SEC,
     GRPC_CHANNEL_OPTIONS,
-    GRPC_SERVER_OPTIONS,
     HEARTBEAT_TIMEOUT_SEC,
     REGISTER_TIMEOUT_SEC,
     RESET_TIMEOUT_SEC,
+    VALID_TRANSPORTS,
 )
 from ..common.gateway import Gateway
-from ..common.models import HardwareInfo, ModelInfo, SamplingParams, StageTelemetry
+from ..common.models import HardwareInfo, ModelInfo, PeerTarget, SamplingParams, StageTelemetry
 from ..common.native import load_opengp_native
 from ..common.passive_store import (
     CheckpointCorruptError,
@@ -36,6 +35,15 @@ from ..common.passive_store import (
     PassiveStorageConfig,
     f16_bytes_to_f32_bytes,
     validate_raw_hidden_bytes,
+)
+from ..common.transport import (
+    GrpcTlsConfig,
+    GrpcWorkerClient,
+    GrpcWorkerServerTransport,
+    TransportError,
+    WorkerClient,
+    WorkerServerTransport,
+    create_coordinator_channel,
 )
 from ..proto import active_mesh_pb2 as pb2
 from ..proto import active_mesh_pb2_grpc as pb2_grpc
@@ -64,61 +72,6 @@ def _resolve_kv_precision(native: Any, precision: str) -> Any:
     raise ValueError(f"Invalid kv_precision '{precision}'; expected 'f16' or 'f32'")
 
 
-class _ActiveWorkerServicer(pb2_grpc.ActiveWorkerServiceServicer):
-    """gRPC service implementation delegating to ActiveWorkerServer."""
-
-    def __init__(self, owner: "ActiveWorkerServer") -> None:
-        self._owner = owner
-
-    def InspectModel(
-        self, request: pb2.InspectModelRequest, context: grpc.ServicerContext
-    ) -> pb2.InspectModelResponse:
-        return self._owner.handle_inspect_model(request)
-
-    def AssignStage(
-        self, request: pb2.AssignStageRequest, context: grpc.ServicerContext
-    ) -> pb2.AssignStageResponse:
-        return self._owner.handle_assign_stage(request)
-
-    def ForwardActivation(
-        self, request: pb2.ActivationPacketMsg, context: grpc.ServicerContext
-    ) -> pb2.ForwardResult:
-        return self._owner.handle_forward_activation(request)
-
-    def ResetSession(
-        self, request: pb2.ResetSessionRequest, context: grpc.ServicerContext
-    ) -> pb2.SimpleStatus:
-        return self._owner.handle_reset_session(request)
-
-    def UnloadStage(
-        self, request: pb2.UnloadStageRequest, context: grpc.ServicerContext
-    ) -> pb2.SimpleStatus:
-        return self._owner.handle_unload_stage(request)
-
-    def RunPrompt(self, request: pb2.RunPromptRequest, context: grpc.ServicerContext):
-        yield from self._owner.handle_run_prompt(request, context)
-
-    def GetStageState(
-        self, request: pb2.StageStateRequest, context: grpc.ServicerContext
-    ) -> pb2.StageStateResponse:
-        return self._owner.handle_get_stage_state(request)
-
-    def FlushCheckpoint(
-        self, request: pb2.FlushCheckpointRequest, context: grpc.ServicerContext
-    ) -> pb2.FlushCheckpointResponse:
-        return self._owner.handle_flush_checkpoint(request)
-
-    def RestoreStage(
-        self, request: pb2.RestoreStageRequest, context: grpc.ServicerContext
-    ) -> pb2.RestoreStageResponse:
-        return self._owner.handle_restore_stage(request)
-
-    def UpdateNextPeer(
-        self, request: pb2.UpdateNextPeerRequest, context: grpc.ServicerContext
-    ) -> pb2.SimpleStatus:
-        return self._owner.handle_update_next_peer(request)
-
-
 class ActiveWorkerServer:
     """Hosts ReasoningEngine (+ optional Gateway) and connects to the BOINC Central Server."""
 
@@ -136,6 +89,9 @@ class ActiveWorkerServer:
         n_threads: int = 0,
         vram_utilization: float = 0.80,
         max_workers: int = 16,
+        transport: str = DEFAULT_TRANSPORT,
+        tls_config: Optional[GrpcTlsConfig] = None,
+        server_transport: Optional[WorkerServerTransport] = None,
     ) -> None:
         self.worker_id = worker_id
         self.server_endpoint = server_endpoint.strip()
@@ -146,6 +102,16 @@ class ActiveWorkerServer:
         self.n_threads = int(n_threads)
         self.vram_utilization = float(vram_utilization)
         self.max_workers = int(max_workers)
+        self.transport = (transport or DEFAULT_TRANSPORT).strip().lower()
+        if self.transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported transport '{transport}'; expected one of {VALID_TRANSPORTS}"
+            )
+        if self.transport == "p2p" and server_transport is None:
+            raise NotImplementedError("P2PWorkerTransport is implemented in Phase 4")
+        self.tls_config = tls_config
+        if self.tls_config is not None and self.tls_config.is_active():
+            self.tls_config.build_channel_credentials()
 
         if advertise_host:
             self.advertise_host = advertise_host.strip()
@@ -180,15 +146,26 @@ class ActiveWorkerServer:
         self._engine: Any = None
         self._gateway: Optional[Gateway] = None
         self._next_peer_endpoint: str = ""
-        self._next_channel: Optional[grpc.Channel] = None
-        self._next_stub: Optional[pb2_grpc.ActiveWorkerServiceStub] = None
+        self._next_peer_id: str = ""
+        self._next_peer_addrs: List[str] = []
+        self._next_peer_target: PeerTarget = PeerTarget()
+        self._next_client: Optional[WorkerClient] = None
         self._last_step_id: int = -1
         self._cached_tail_vec: bytes = b""
         self._cached_d_model: int = 0
         self._checkpoint_mgr: Optional[CheckpointManager] = None
         self._passive_config: PassiveStorageConfig = PassiveStorageConfig(enabled=False)
 
-        self._server: Optional[grpc.Server] = None
+        self._server_transport: WorkerServerTransport = (
+            server_transport
+            or GrpcWorkerServerTransport(
+                handler=self,
+                host=self.host,
+                port=self.port,
+                advertise_host=self.advertise_host,
+                max_workers=self.max_workers,
+            )
+        )
         self.advertise_endpoint: str = f"{self.advertise_host}:{self.port}"
         self._coord_channel: Optional[grpc.Channel] = None
         self._coord_stub: Optional[pb2_grpc.CoordinatorServiceStub] = None
@@ -198,6 +175,19 @@ class ActiveWorkerServer:
         self._disconnected_logged: bool = False
         self._stop_event = threading.Event()
         self._is_running = False
+
+    @property
+    def peer_id(self) -> str:
+        return self._server_transport.peer_id
+
+    @property
+    def peer_addrs(self) -> List[str]:
+        return self._server_transport.peer_addrs
+
+    def _create_peer_client(self, target: PeerTarget) -> WorkerClient:
+        if self._is_running:
+            return self._server_transport.create_peer_client(target)
+        return GrpcWorkerClient(target)
 
     def _probe_worker_hardware(self) -> HardwareInfo:
         if self.device == "cpu":
@@ -219,14 +209,14 @@ class ActiveWorkerServer:
         return HardwareInfo.from_native(raw)
 
     def _unload_locked(self) -> None:
-        if self._next_channel is not None:
-            try:
-                self._next_channel.close()
-            except Exception:
-                pass
-        self._next_channel = None
-        self._next_stub = None
+        old_client = self._next_client
+        self._next_client = None
         self._next_peer_endpoint = ""
+        self._next_peer_id = ""
+        self._next_peer_addrs = []
+        self._next_peer_target = PeerTarget()
+        if old_client is not None:
+            old_client.close()
 
         if self._gateway is not None:
             self._gateway.close()
@@ -282,6 +272,11 @@ class ActiveWorkerServer:
                 ok=False,
                 error="next_peer_endpoint cannot match worker's own endpoint",
             )
+        if request.next_peer_id and self.peer_id and request.next_peer_id == self.peer_id:
+            return pb2.AssignStageResponse(
+                ok=False,
+                error="next_peer_id cannot match worker's own peer_id",
+            )
         if request.layer_end < request.layer_start:
             return pb2.AssignStageResponse(
                 ok=False,
@@ -310,6 +305,8 @@ class ActiveWorkerServer:
                 error=f"Invalid passive_storage config: {exc}",
             )
 
+        next_client: Optional[WorkerClient] = None
+        resp_msg: Optional[pb2.AssignStageResponse] = None
         with self._state_lock:
             self._unload_locked()
             try:
@@ -371,14 +368,13 @@ class ActiveWorkerServer:
                         layer_end=int(request.layer_end),
                     )
 
-                next_channel = None
-                next_stub = None
-                if request.next_peer_endpoint:
-                    next_channel = grpc.insecure_channel(
-                        request.next_peer_endpoint,
-                        options=GRPC_CHANNEL_OPTIONS,
-                    )
-                    next_stub = pb2_grpc.ActiveWorkerServiceStub(next_channel)
+                next_target = PeerTarget(
+                    endpoint=request.next_peer_endpoint,
+                    peer_id=request.next_peer_id,
+                    peer_addrs=tuple(request.next_peer_addrs),
+                )
+                if not next_target.is_empty:
+                    next_client = self._create_peer_client(next_target)
 
                 self._session_id = request.session_id
                 self._model_id = request.model_id
@@ -391,9 +387,11 @@ class ActiveWorkerServer:
                 self._gateway = gateway
                 self._checkpoint_mgr = ckpt_mgr
                 self._passive_config = passive_cfg
-                self._next_peer_endpoint = request.next_peer_endpoint
-                self._next_channel = next_channel
-                self._next_stub = next_stub
+                self._next_peer_endpoint = next_target.endpoint
+                self._next_peer_id = next_target.peer_id
+                self._next_peer_addrs = list(next_target.peer_addrs)
+                self._next_peer_target = next_target
+                self._next_client = next_client
                 self._last_step_id = -1
                 self._cached_tail_vec = b""
                 self._cached_d_model = 0
@@ -411,10 +409,10 @@ class ActiveWorkerServer:
                     "ON" if self._passive_config.enabled else "OFF",
                     actual_ctx,
                     active_backend,
-                    self._next_peer_endpoint or "<none>",
+                    self._next_peer_endpoint or self._next_peer_id or "<none>",
                 )
 
-                return pb2.AssignStageResponse(
+                resp_msg = pb2.AssignStageResponse(
                     ok=True,
                     actual_ctx_size=actual_ctx,
                     n_resident_layers=n_resident,
@@ -428,11 +426,16 @@ class ActiveWorkerServer:
                 self._unload_locked()
                 return pb2.AssignStageResponse(ok=False, error=str(exc))
 
+        if next_client is not None:
+            next_client.prewarm()
+        assert resp_msg is not None
+        return resp_msg
+
     def _run_local_stage(
         self,
         in_pkt: Any,
         payload_in_bytes: int,
-    ) -> Tuple[Any, float, bool, Optional[pb2_grpc.ActiveWorkerServiceStub], str, int, int]:
+    ) -> Tuple[Any, float, bool, Optional[WorkerClient], str, int, int]:
         with self._state_lock:
             if self._engine is None:
                 raise RuntimeError(f"Worker '{self.worker_id}' has no active ReasoningEngine")
@@ -441,7 +444,7 @@ class ActiveWorkerServer:
                 out_pkt,
                 float(compute_ms),
                 self._is_tail,
-                self._next_stub,
+                self._next_client,
                 self._activation_dtype,
                 self._layer_start,
                 self._layer_end,
@@ -449,38 +452,33 @@ class ActiveWorkerServer:
 
     def _forward_downstream_with_reconnect(
         self,
-        next_stub: pb2_grpc.ActiveWorkerServiceStub,
+        next_client: WorkerClient,
         next_msg: pb2.ActivationPacketMsg,
     ) -> Tuple[pb2.ForwardResult, float]:
         t0 = time.perf_counter()
         try:
-            downstream = next_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
+            downstream = next_client.forward_activation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
             return downstream, (time.perf_counter() - t0) * 1000.0
-        except grpc.RpcError as exc:
-            if exc.code() != grpc.StatusCode.UNAVAILABLE:
+        except TransportError as exc:
+            if not exc.is_unavailable:
                 raise
+            old_client: Optional[WorkerClient] = None
             with self._state_lock:
-                if next_msg.session_id != self._session_id or not self._next_peer_endpoint:
+                if next_msg.session_id != self._session_id or self._next_peer_target.is_empty:
                     raise
                 logger.info(
-                    "Worker [%s] refreshing downstream channel to %s after UNAVAILABLE",
+                    "Worker [%s] refreshing downstream client to %s after UNAVAILABLE",
                     self.worker_id,
-                    self._next_peer_endpoint,
+                    self._next_peer_target.key,
                 )
-                if self._next_channel is not None:
-                    try:
-                        self._next_channel.close()
-                    except Exception:
-                        pass
-                self._next_channel = grpc.insecure_channel(
-                    self._next_peer_endpoint,
-                    options=GRPC_CHANNEL_OPTIONS,
-                )
-                self._next_stub = pb2_grpc.ActiveWorkerServiceStub(self._next_channel)
-                fresh_stub = self._next_stub
+                old_client = self._next_client
+                fresh_client = self._create_peer_client(self._next_peer_target)
+                self._next_client = fresh_client
 
+            if old_client is not None:
+                old_client.close()
             t_retry = time.perf_counter()
-            downstream = fresh_stub.ForwardActivation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
+            downstream = fresh_client.forward_activation(next_msg, timeout=FORWARD_TIMEOUT_SEC)
             return downstream, (time.perf_counter() - t_retry) * 1000.0
 
     def _record_stage_output_locked(
@@ -528,7 +526,7 @@ class ActiveWorkerServer:
                     )
                 out_pkt, compute_ms = self._engine.forward_packet(in_pkt)
                 is_tail = self._is_tail
-                next_stub = self._next_stub
+                next_client = self._next_client
                 wire_dtype = self._activation_dtype
                 layer_start = self._layer_start
                 layer_end = self._layer_end
@@ -556,7 +554,7 @@ class ActiveWorkerServer:
                     stage_telemetry=[tel.to_proto()],
                 )
 
-            if next_stub is None:
+            if next_client is None:
                 return pb2.ForwardResult(
                     ok=False,
                     error=f"Worker '{self.worker_id}' is non-tail without next_peer_endpoint",
@@ -568,7 +566,7 @@ class ActiveWorkerServer:
                 step_id=int(request.step_id),
                 dtype=wire_dtype,
             )
-            downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
+            downstream, rpc_ms = self._forward_downstream_with_reconnect(next_client, next_msg)
             if not downstream.ok:
                 return pb2.ForwardResult(ok=False, error=downstream.error)
 
@@ -611,10 +609,10 @@ class ActiveWorkerServer:
                 self._last_step_id = -1
                 self._cached_tail_vec = b""
                 self._cached_d_model = 0
-                next_stub = self._next_stub
+                next_client = self._next_client
 
-            if request.propagate_downstream and next_stub is not None:
-                downstream = next_stub.ResetSession(request, timeout=RESET_TIMEOUT_SEC)
+            if request.propagate_downstream and next_client is not None:
+                downstream = next_client.reset_session(request, timeout=RESET_TIMEOUT_SEC)
                 if not downstream.ok:
                     return downstream
             return pb2.SimpleStatus(ok=True)
@@ -873,7 +871,7 @@ class ActiveWorkerServer:
                 out_pkt, compute_ms = self._engine.forward_packet(in_pkt)
                 n_past = int(self._engine.get_kv_n_past())
                 is_tail = self._is_tail
-                next_stub = self._next_stub
+                next_client = self._next_client
                 wire_dtype = self._activation_dtype
                 l_start = self._layer_start
                 l_end = self._layer_end
@@ -916,7 +914,7 @@ class ActiveWorkerServer:
                 )
 
             if request.propagate_downstream:
-                if next_stub is None:
+                if next_client is None:
                     return pb2.RestoreStageResponse(
                         ok=False,
                         error_code="ENGINE_ERROR",
@@ -928,7 +926,7 @@ class ActiveWorkerServer:
                     step_id=int(request.step_id),
                     dtype=wire_dtype,
                 )
-                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
+                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_client, next_msg)
                 if not downstream.ok:
                     return pb2.RestoreStageResponse(
                         ok=False,
@@ -978,6 +976,13 @@ class ActiveWorkerServer:
             )
 
     def handle_update_next_peer(self, request: pb2.UpdateNextPeerRequest) -> pb2.SimpleStatus:
+        next_target = PeerTarget(
+            endpoint=request.next_peer_endpoint,
+            peer_id=request.next_peer_id,
+            peer_addrs=tuple(request.next_peer_addrs),
+        )
+        old_client: Optional[WorkerClient] = None
+        new_client: Optional[WorkerClient] = None
         with self._state_lock:
             if request.session_id != self._session_id:
                 return pb2.SimpleStatus(
@@ -997,32 +1002,39 @@ class ActiveWorkerServer:
                     ok=False,
                     error="next_peer_endpoint cannot match worker's own endpoint",
                 )
-
-            if self._next_channel is not None:
-                try:
-                    self._next_channel.close()
-                except Exception:
-                    pass
-            self._next_channel = None
-            self._next_stub = None
-            self._next_peer_endpoint = request.next_peer_endpoint
-
-            if self._next_peer_endpoint:
-                self._next_channel = grpc.insecure_channel(
-                    self._next_peer_endpoint,
-                    options=GRPC_CHANNEL_OPTIONS,
+            if request.next_peer_id and self.peer_id and request.next_peer_id == self.peer_id:
+                return pb2.SimpleStatus(
+                    ok=False,
+                    error="next_peer_id cannot match worker's own peer_id",
                 )
-                self._next_stub = pb2_grpc.ActiveWorkerServiceStub(self._next_channel)
+
+            old_client = self._next_client
+            if not next_target.is_empty:
+                new_client = self._create_peer_client(next_target)
+            self._next_client = new_client
+            self._next_peer_endpoint = next_target.endpoint
+            self._next_peer_id = next_target.peer_id
+            self._next_peer_addrs = list(next_target.peer_addrs)
+            self._next_peer_target = next_target
 
             logger.info(
-                "Worker [%s] updated next_peer_endpoint=%s for session=%s",
+                "Worker [%s] updated next_peer=%s for session=%s",
                 self.worker_id,
-                self._next_peer_endpoint or "<none>",
+                next_target.key or "<none>",
                 self._session_id,
             )
-            return pb2.SimpleStatus(ok=True)
 
-    def handle_run_prompt(self, request: pb2.RunPromptRequest, context: grpc.ServicerContext):
+        if old_client is not None:
+            old_client.close()
+        if new_client is not None:
+            new_client.prewarm()
+        return pb2.SimpleStatus(ok=True)
+
+    def handle_run_prompt(
+        self,
+        request: pb2.RunPromptRequest,
+        is_active: Optional[Callable[[], bool]] = None,
+    ):
         with self._prompt_lock:
             with self._state_lock:
                 if request.session_id != self._session_id:
@@ -1051,7 +1063,7 @@ class ActiveWorkerServer:
                         raise RuntimeError("Session changed during RunPrompt")
                     has_engine = self._engine is not None
                     is_tail = self._is_tail
-                    next_stub = self._next_stub
+                    next_client = self._next_client
                     wire_dtype = self._activation_dtype
                     layer_start = self._layer_start
                     layer_end = self._layer_end
@@ -1084,7 +1096,7 @@ class ActiveWorkerServer:
                         )
                     return final_vec, tels
 
-                if next_stub is None:
+                if next_client is None:
                     raise RuntimeError(
                         f"Gateway worker '{self.worker_id}' missing downstream peer endpoint"
                     )
@@ -1095,7 +1107,7 @@ class ActiveWorkerServer:
                     step_id=step_id,
                     dtype=wire_dtype,
                 )
-                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_stub, next_msg)
+                downstream, rpc_ms = self._forward_downstream_with_reconnect(next_client, next_msg)
                 if not downstream.ok:
                     raise RuntimeError(downstream.error)
 
@@ -1154,7 +1166,7 @@ class ActiveWorkerServer:
             worker_thread.start()
 
             while True:
-                if not context.is_active():
+                if is_active is not None and not is_active():
                     break
                 try:
                     kind, payload = stream_queue.get(timeout=0.5)
@@ -1198,11 +1210,21 @@ class ActiveWorkerServer:
 
     def _ensure_coord_stub(self) -> None:
         if self._coord_stub is None and self.server_endpoint:
-            self._coord_channel = grpc.insecure_channel(
+            self._coord_channel = create_coordinator_channel(
                 self.server_endpoint,
+                tls_config=self.tls_config,
                 options=GRPC_CHANNEL_OPTIONS,
             )
             self._coord_stub = pb2_grpc.CoordinatorServiceStub(self._coord_channel)
+
+    def _reset_coord_stub(self) -> None:
+        if self._coord_channel is not None:
+            try:
+                self._coord_channel.close()
+            except Exception:
+                pass
+        self._coord_channel = None
+        self._coord_stub = None
 
     def _try_register_once(self) -> Tuple[bool, str]:
         self._ensure_coord_stub()
@@ -1214,6 +1236,8 @@ class ActiveWorkerServer:
             endpoint=self.advertise_endpoint,
             hardware=self.hardware.to_proto(),
             available_models=self.catalog.available_models(),
+            peer_id=self.peer_id,
+            peer_addrs=self.peer_addrs,
         )
         try:
             resp = self._coord_stub.RegisterWorker(req, timeout=REGISTER_TIMEOUT_SEC)
@@ -1223,15 +1247,17 @@ class ActiveWorkerServer:
                 self._registered = True
                 self._disconnected_logged = False
                 logger.info(
-                    "Worker [%s] registered with server %s (endpoint=%s, models=%s)",
+                    "Worker [%s] registered with server %s (endpoint=%s, transport=%s, models=%s)",
                     self.worker_id,
                     self.server_endpoint,
                     self.advertise_endpoint,
+                    self.transport,
                     self.catalog.available_models(),
                 )
                 return True, ""
             return False, resp.error or "registration rejected"
         except Exception as exc:
+            self._reset_coord_stub()
             return False, str(exc)
 
     def _register_with_coordinator(self, timeout_sec: float = 15.0) -> None:
@@ -1259,16 +1285,20 @@ class ActiveWorkerServer:
             wait_sec = min(self._hb_interval, 1.0) if not self._registered else self._hb_interval
             if self._stop_event.wait(wait_sec):
                 break
-            if self._coord_stub is None:
+            if not self.server_endpoint:
                 continue
             if not self._registered:
                 self._try_register_once()
+                continue
+            self._ensure_coord_stub()
+            if self._coord_stub is None:
                 continue
             try:
                 req = pb2.HeartbeatRequest(
                     worker_id=self.worker_id,
                     active_session_id=self._session_id,
                     vram_used_bytes=self._vram_used_bytes,
+                    peer_addrs=self.peer_addrs,
                 )
                 resp = self._coord_stub.Heartbeat(req, timeout=HEARTBEAT_TIMEOUT_SEC)
                 if not resp.ok:
@@ -1281,6 +1311,7 @@ class ActiveWorkerServer:
                     self._try_register_once()
             except Exception as exc:
                 self._registered = False
+                self._reset_coord_stub()
                 if not self._disconnected_logged:
                     logger.warning(
                         "Lost connection to central server %s (%s) — will auto-re-register when available",
@@ -1301,28 +1332,17 @@ class ActiveWorkerServer:
         self._stop_event.clear()
         self._registered = False
         self._disconnected_logged = False
-        self._server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=self.max_workers),
-            options=GRPC_SERVER_OPTIONS,
-        )
-        pb2_grpc.add_ActiveWorkerServiceServicer_to_server(_ActiveWorkerServicer(self), self._server)
-
-        bound_port = self._server.add_insecure_port(f"{self.host}:{self.port}")
-        if bound_port == 0:
-            self._server = None
-            raise RuntimeError(f"Failed to bind worker gRPC port on {self.host}:{self.port}")
-
-        self.port = bound_port
-        self.advertise_endpoint = f"{self.advertise_host}:{self.port}"
-        self._server.start()
+        self._server_transport.start()
+        self.port = self._server_transport.bound_port
+        self.advertise_endpoint = self._server_transport.advertise_endpoint
         self._is_running = True
 
         logger.info(
-            "ActiveWorkerServer [%s] listening on %s:%d (advertise=%s, backend=%s)",
+            "ActiveWorkerServer [%s] listening (%s, advertise=%s, peer_id=%s, backend=%s)",
             self.worker_id,
-            self.host,
-            self.port,
+            self._server_transport.transport_name,
             self.advertise_endpoint,
+            self.peer_id or "<none>",
             self.hardware.device_name,
         )
 
@@ -1360,20 +1380,10 @@ class ActiveWorkerServer:
         with self._state_lock:
             self._unload_locked()
 
-        if self._coord_channel is not None:
-            try:
-                self._coord_channel.close()
-            except Exception:
-                pass
-        self._coord_channel = None
-        self._coord_stub = None
-
-        if self._server is not None:
-            stop_ev = self._server.stop(grace)
-            stop_ev.wait(timeout=max(grace, 0.0) + 1.0)
-            self._server = None
+        self._reset_coord_stub()
+        self._server_transport.stop(grace=grace)
         logger.info("ActiveWorkerServer [%s] stopped.", self.worker_id)
 
     def wait_for_termination(self) -> None:
-        if self._server is not None:
-            self._server.wait_for_termination()
+        if self._is_running:
+            self._server_transport.wait_for_termination()

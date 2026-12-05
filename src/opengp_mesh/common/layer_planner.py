@@ -241,7 +241,10 @@ class LayerPlanner:
             s_end = cursor + counts[idx]
             cursor = s_end
             is_tail = idx == (k - 1) and target_end == model.n_layers
-            next_endpoint = "" if idx == (k - 1) else scored[idx + 1].worker.endpoint
+            next_worker = None if idx == (k - 1) else scored[idx + 1].worker
+            next_endpoint = "" if next_worker is None else next_worker.endpoint
+            next_peer_id = "" if next_worker is None else next_worker.peer_id
+            next_peer_addrs = [] if next_worker is None else list(next_worker.peer_addrs)
             assignments.append(
                 StageAssignment(
                     worker_id=cap.worker.worker_id,
@@ -253,6 +256,10 @@ class LayerPlanner:
                     is_tail=is_tail,
                     enable_gateway=(gateway_mode == "worker" and start == 0 and idx == 0),
                     estimated_resident_bytes=int(counts[idx] * cap.estimated_layer_bytes),
+                    peer_id=cap.worker.peer_id,
+                    peer_addrs=list(cap.worker.peer_addrs),
+                    next_peer_id=next_peer_id,
+                    next_peer_addrs=next_peer_addrs,
                 )
             )
         return assignments

@@ -27,6 +27,8 @@ class WorkerRegistry:
         endpoint: str,
         hardware: HardwareInfo,
         available_models: List[str],
+        peer_id: str = "",
+        peer_addrs: Optional[List[str]] = None,
     ) -> WorkerRecord:
         now = time.monotonic()
         with self._cond:
@@ -37,6 +39,8 @@ class WorkerRegistry:
                 available_models=list(available_models),
                 registered_at=now,
                 last_heartbeat=now,
+                peer_id=peer_id,
+                peer_addrs=list(peer_addrs or []),
             )
             self._workers[worker_id] = rec
             self._reg_seq += 1
@@ -62,6 +66,7 @@ class WorkerRegistry:
         worker_id: str,
         active_session_id: str = "",
         vram_used_bytes: int = 0,
+        peer_addrs: Optional[List[str]] = None,
     ) -> bool:
         now = time.monotonic()
         with self._lock:
@@ -71,6 +76,8 @@ class WorkerRegistry:
             rec.last_heartbeat = now
             rec.active_session_id = active_session_id
             rec.vram_used_bytes = int(vram_used_bytes)
+            if peer_addrs:
+                rec.peer_addrs = list(peer_addrs)
             return True
 
     @staticmethod

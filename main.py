@@ -10,9 +10,7 @@ import signal
 import socket
 import sys
 from pathlib import Path
-from typing import Dict, List
-
-import grpc
+from typing import Dict, List, Optional
 
 src_dir = Path(__file__).resolve().parent / "src"
 if str(src_dir) not in sys.path:
@@ -31,6 +29,7 @@ from opengp_mesh.common.config import (
 )
 from opengp_mesh.common.models import PromptResult, SamplingParams, StageTelemetry
 from opengp_mesh.common.passive_store import PassiveStorageConfig
+from opengp_mesh.common.transport import GrpcTlsConfig, create_coordinator_channel
 from opengp_mesh.proto import active_mesh_pb2 as pb2
 from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
@@ -183,6 +182,48 @@ def _add_sampling_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-tokens", type=int, default=256, help="Max generated tokens per prompt")
 
 
+def _add_client_tls_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--tls",
+        action="store_true",
+        help="Enable gRPC TLS when connecting to CentralServer",
+    )
+    parser.add_argument("--tls-ca", default=None, help="CA certificate PEM path to verify CentralServer")
+    parser.add_argument("--tls-cert", default=None, help="Client certificate PEM path (optional mTLS)")
+    parser.add_argument("--tls-key", default=None, help="Client private key PEM path (optional mTLS)")
+    parser.add_argument(
+        "--tls-server-name",
+        default=None,
+        help="Override expected TLS certificate hostname/SAN for CentralServer",
+    )
+
+
+def _client_tls_from_args(args: argparse.Namespace) -> Optional[GrpcTlsConfig]:
+    cfg = GrpcTlsConfig(
+        enabled=bool(getattr(args, "tls", False)),
+        ca_cert_path=getattr(args, "tls_ca", None),
+        cert_path=getattr(args, "tls_cert", None),
+        key_path=getattr(args, "tls_key", None),
+        server_name_override=getattr(args, "tls_server_name", None),
+    )
+    return cfg if cfg.is_active() else None
+
+
+def _server_tls_from_args(args: argparse.Namespace) -> Optional[GrpcTlsConfig]:
+    ca = getattr(args, "tls_ca", None)
+    cert = getattr(args, "tls_cert", None)
+    key = getattr(args, "tls_key", None)
+    if not any([ca, cert, key]):
+        return None
+    return GrpcTlsConfig(
+        enabled=True,
+        ca_cert_path=ca,
+        cert_path=cert,
+        key_path=key,
+        require_client_cert=bool(ca),
+    )
+
+
 def _install_sigterm_handler() -> None:
     def _handle_sig(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -209,6 +250,7 @@ def _run_worker(args: argparse.Namespace) -> int:
         gpu_device_id=args.gpu_id,
         n_threads=args.threads,
         vram_utilization=args.vram_util,
+        tls_config=_client_tls_from_args(args),
     )
     wait_for_reg = args.register_timeout > 0.0
     reg_timeout = args.register_timeout if wait_for_reg else 15.0
@@ -295,6 +337,7 @@ def _run_server(args: argparse.Namespace) -> int:
         checkpoint_dtype=str(args.checkpoint_dtype),
     )
 
+    server_tls = _server_tls_from_args(args)
     server = CentralServer(
         host=args.host,
         port=args.port,
@@ -305,11 +348,13 @@ def _run_server(args: argparse.Namespace) -> int:
         passive_config=passive_cfg,
         failover_policy=args.failover_policy,
         failover_wait_sec=float(args.failover_wait_sec),
+        tls_config=server_tls,
     )
     server.start()
     print(
         f"CentralServer listening at {server.host}:{server.port} "
-        f"| gateway_mode={server.gateway_mode} | model_id={server.model_id} "
+        f"| gateway_mode={server.gateway_mode} | tls={'ON' if server_tls else 'OFF'} "
+        f"| model_id={server.model_id} "
         f"| passive={'ON' if passive_cfg.enabled else 'OFF'} | failover={server.failover_policy}"
     )
     print(f"Waiting for at least {args.min_workers} active worker(s)...")
@@ -396,7 +441,11 @@ def _run_submit(args: argparse.Namespace) -> int:
     prompts = _load_prompts(args.prompts, args.prompts_file, allow_empty=False)
     sampling = _sampling_from_args(args)
 
-    channel = grpc.insecure_channel(args.server, options=GRPC_CHANNEL_OPTIONS)
+    channel = create_coordinator_channel(
+        args.server,
+        tls_config=_client_tls_from_args(args),
+        options=GRPC_CHANNEL_OPTIONS,
+    )
     stub = pb2_grpc.CoordinatorServiceStub(channel)
     try:
         status = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=INSPECT_TIMEOUT_SEC)
@@ -467,7 +516,11 @@ def _run_submit(args: argparse.Namespace) -> int:
 
 
 def _run_status(args: argparse.Namespace) -> int:
-    channel = grpc.insecure_channel(args.server, options=GRPC_CHANNEL_OPTIONS)
+    channel = create_coordinator_channel(
+        args.server,
+        tls_config=_client_tls_from_args(args),
+        options=GRPC_CHANNEL_OPTIONS,
+    )
     stub = pb2_grpc.CoordinatorServiceStub(channel)
     try:
         status = stub.GetClusterStatus(pb2.ClusterStatusRequest(), timeout=INSPECT_TIMEOUT_SEC)
@@ -512,6 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Seconds to block waiting for server at startup (0 = retry in background & auto-re-register)",
     )
+    _add_client_tls_args(wp)
 
     # server subcommand
     sp = sub.add_parser("server", help="Start BOINC-style Central Server (one-shot, --interactive, or --serve)")
@@ -582,6 +636,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Max workers placed in active pipeline (0 = use all; extra workers remain hot standbys)",
     )
+    sp.add_argument("--tls-cert", default=None, help="Server TLS certificate PEM path for CoordinatorService")
+    sp.add_argument("--tls-key", default=None, help="Server TLS private key PEM path for CoordinatorService")
+    sp.add_argument(
+        "--tls-ca",
+        default=None,
+        help="CA certificate PEM path for client certificate verification (enables mTLS)",
+    )
     _add_sampling_args(sp)
 
     # submit subcommand
@@ -591,11 +652,13 @@ def build_parser() -> argparse.ArgumentParser:
     subp.add_argument("--prompts-file", default=None, help="Path to newline-separated prompts or JSONL file")
     subp.add_argument("--system", default="", help="Optional system prompt")
     subp.add_argument("--out", default=None, help="Optional output JSONL file path")
+    _add_client_tls_args(subp)
     _add_sampling_args(subp)
 
     # status subcommand
     stp = sub.add_parser("status", help="Inspect workers and assigned pipeline stages on a running Central Server")
     stp.add_argument("--server", default=f"127.0.0.1:{DEFAULT_SERVER_PORT}", help="Central server host:port")
+    _add_client_tls_args(stp)
 
     return parser
 
