@@ -13,6 +13,15 @@ Distributed active compute mesh and BOINC-style batch inference coordinator buil
 - **Automatic Stage Re-Hydration on Worker Rejoin**: If an active worker drops/crashes after a pipeline has been assigned and later rejoins (with the same `worker_id`), the Central Server automatically re-assigns its `[layer_start .. layer_end)` slice without reloading healthy peers, and upstream peers transparently refresh stale gRPC channels on reconnect.
 - **Optional Reed-Solomon Passive Checkpointing & Mid-Prompt Failover (M4)**: Disabled by default (`passive=OFF`, zero `rs_p2p`/`zfec` imports). When enabled via `--passive-seeds`, stages asynchronously offload boundary hidden activations (`H_L`) — never KV caches — to `reed-solomon` (`rs_p2p`), allowing mid-prompt crash recovery via `Standby -> Wait (--failover-wait-sec) -> Dynamic Re-Slicing` and a 3-level activation fallback ladder if passive shards are missing or corrupted.
 
+## Documentation
+
+- [Documentation Overview](docs/README.md) — 3-repository ecosystem map and reading guide
+- [Architecture, Terminology & Modes](docs/ARCHITECTURE_AND_CONCEPTS.md) — Definitions of Central Server, Active Worker, Gateway, Stage, Tail, Standby, Passive Peer, and all operating modes
+- [Execution Flows & Lifecycles](docs/EXECUTION_FLOWS.md) — Bootstrap, `LayerPlanner` slicing, prefill/decode data plane, `SubmitBatch` streaming, and auto-rehydration
+- [Passive Checkpointing & Mid-Prompt Failover (M4)](docs/FAILOVER_AND_CHECKPOINTING.md) — Optional `rs_p2p` checkpointing, hybrid in-RAM tail fallback, 4-step repair cascade, and 3-level recovery ladder
+- [gRPC Protocol, Code Map & CLI Reference](docs/PROTOCOL_AND_REFERENCE.md) — RPC tables, module index, CLI flags, config constants, and LAN troubleshooting
+- [Agent & Contributor Guide](AGENTS.md) — Ownership map, commands, and non-negotiable architectural invariants
+
 ---
 
 ## Setup
