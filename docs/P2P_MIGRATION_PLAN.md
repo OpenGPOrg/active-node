@@ -131,7 +131,7 @@ All 10 invariants from [AGENTS.md](../AGENTS.md) remain strictly enforced across
 | Phase | Status | Notes |
 | :--- | :--- | :--- |
 | **Phase 0** — Plan, Dependencies, Stubs & API Probe | `DONE` | Plan docs created, `libp2p==0.8.3` + `protobuf==6.33.6` installed, stubs regenerated, 22/22 `pytest` & 3/3 `rs_p2p` suites pass, TLS 1.3 Trio-thread probe passed |
-| **Phase 1** — `reed-solomon` Core `py-libp2p` Transport | `PENDING` | — |
+| **Phase 1** — `reed-solomon` Core `py-libp2p` Transport | `DONE` | Built `src/rs_p2p/p2p/` (`TrioLoopRunner`, Ed25519 `peer.key`, `TLSTransport`, `RpcFrame`, `P2PRelayServer`, `KadDHT` wrapper) + `main.py relay`; 4/4 `test_p2p_transport.py`, 3/3 `rs_p2p` suites, and 22/22 `pytest` pass |
 | **Phase 2** — `reed-solomon` Services, Server & Client Migration | `PENDING` | — |
 | **Phase 3** — `opengp-active-node` Transport Abstraction & gRPC TLS | `PENDING` | — |
 | **Phase 4** — `opengp-active-node` `P2PWorkerTransport` | `PENDING` | — |
