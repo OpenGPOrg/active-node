@@ -38,8 +38,8 @@ from ..common.passive_store import (
 )
 from ..common.transport import (
     GrpcTlsConfig,
-    GrpcWorkerClient,
     GrpcWorkerServerTransport,
+    P2PConfig,
     TransportError,
     WorkerClient,
     WorkerServerTransport,
@@ -91,6 +91,7 @@ class ActiveWorkerServer:
         max_workers: int = 16,
         transport: str = DEFAULT_TRANSPORT,
         tls_config: Optional[GrpcTlsConfig] = None,
+        p2p_config: Optional[P2PConfig] = None,
         server_transport: Optional[WorkerServerTransport] = None,
     ) -> None:
         self.worker_id = worker_id
@@ -107,8 +108,7 @@ class ActiveWorkerServer:
             raise ValueError(
                 f"Unsupported transport '{transport}'; expected one of {VALID_TRANSPORTS}"
             )
-        if self.transport == "p2p" and server_transport is None:
-            raise NotImplementedError("P2PWorkerTransport is implemented in Phase 4")
+        self.p2p_config = p2p_config
         self.tls_config = tls_config
         if self.tls_config is not None and self.tls_config.is_active():
             self.tls_config.build_channel_credentials()
@@ -156,16 +156,30 @@ class ActiveWorkerServer:
         self._checkpoint_mgr: Optional[CheckpointManager] = None
         self._passive_config: PassiveStorageConfig = PassiveStorageConfig(enabled=False)
 
-        self._server_transport: WorkerServerTransport = (
-            server_transport
-            or GrpcWorkerServerTransport(
+        if server_transport is not None:
+            self._server_transport: WorkerServerTransport = server_transport
+        elif self.transport == "p2p":
+            from ..common.p2p_transport import P2PWorkerServerTransport
+
+            cfg = p2p_config or P2PConfig(
+                listen_host=self.host,
+                listen_port=self.port,
+                advertise_host=self.advertise_host,
+                enable_relay_hop=False,
+            )
+            self._server_transport = P2PWorkerServerTransport(
+                handler=self,
+                config=cfg,
+                worker_id=self.worker_id,
+            )
+        else:
+            self._server_transport = GrpcWorkerServerTransport(
                 handler=self,
                 host=self.host,
                 port=self.port,
                 advertise_host=self.advertise_host,
                 max_workers=self.max_workers,
             )
-        )
         self.advertise_endpoint: str = f"{self.advertise_host}:{self.port}"
         self._coord_channel: Optional[grpc.Channel] = None
         self._coord_stub: Optional[pb2_grpc.CoordinatorServiceStub] = None
@@ -185,9 +199,7 @@ class ActiveWorkerServer:
         return self._server_transport.peer_addrs
 
     def _create_peer_client(self, target: PeerTarget) -> WorkerClient:
-        if self._is_running:
-            return self._server_transport.create_peer_client(target)
-        return GrpcWorkerClient(target)
+        return self._server_transport.create_peer_client(target)
 
     def _probe_worker_hardware(self) -> HardwareInfo:
         if self.device == "cpu":
@@ -1231,17 +1243,38 @@ class ActiveWorkerServer:
         if self._coord_stub is None:
             return False, "no server_endpoint configured"
 
-        req = pb2.RegisterWorkerRequest(
-            worker_id=self.worker_id,
-            endpoint=self.advertise_endpoint,
-            hardware=self.hardware.to_proto(),
-            available_models=self.catalog.available_models(),
-            peer_id=self.peer_id,
-            peer_addrs=self.peer_addrs,
-        )
         try:
+            if self.transport == "p2p":
+                status = self._coord_stub.GetClusterStatus(
+                    pb2.ClusterStatusRequest(), timeout=REGISTER_TIMEOUT_SEC
+                )
+                if status.transport_mode and status.transport_mode != self.transport:
+                    return (
+                        False,
+                        f"Transport mismatch: worker='{self.transport}' vs server='{status.transport_mode}'",
+                    )
+                if status.p2p_relay_addrs:
+                    self._server_transport.ensure_relays(
+                        list(status.p2p_relay_addrs),
+                        timeout=REGISTER_TIMEOUT_SEC,
+                    )
+                    self.advertise_endpoint = self._server_transport.advertise_endpoint
+
+            req = pb2.RegisterWorkerRequest(
+                worker_id=self.worker_id,
+                endpoint=self.advertise_endpoint,
+                hardware=self.hardware.to_proto(),
+                available_models=self.catalog.available_models(),
+                peer_id=self.peer_id,
+                peer_addrs=self.peer_addrs,
+            )
             resp = self._coord_stub.RegisterWorker(req, timeout=REGISTER_TIMEOUT_SEC)
             if resp.ok:
+                if resp.transport_mode and resp.transport_mode != self.transport:
+                    return (
+                        False,
+                        f"Transport mismatch: worker='{self.transport}' vs server='{resp.transport_mode}'",
+                    )
                 if resp.heartbeat_interval_sec > 0.0:
                     self._hb_interval = float(resp.heartbeat_interval_sec)
                 self._registered = True

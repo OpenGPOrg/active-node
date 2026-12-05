@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from concurrent import futures
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, TypeVar
@@ -62,6 +62,22 @@ def _read_pem_bytes(path_str: str, label: str) -> bytes:
     if not path.is_file():
         raise FileNotFoundError(f"{label} file not found: {path}")
     return path.read_bytes()
+
+
+@dataclass
+class P2PConfig:
+    """Configuration for py-libp2p active worker and coordinator relay nodes."""
+
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 0
+    advertise_host: Optional[str] = None
+    key_path: Optional[str] = None
+    relay_addrs: List[str] = field(default_factory=list)
+    psk: Optional[str] = None
+    enable_dcutr: bool = True
+    enable_autonat: bool = True
+    enable_relay_hop: bool = False
+    disable_direct_listen: bool = False
 
 
 @dataclass
@@ -327,6 +343,11 @@ class WorkerServerTransport(ABC):
 
     @property
     def peer_addrs(self) -> List[str]:
+        return []
+
+    def ensure_relays(self, relay_addrs: Sequence[str], timeout: float = 15.0) -> List[str]:
+        """Optional hook to reserve Circuit Relay v2 slots after transport startup."""
+        _ = (relay_addrs, timeout)
         return []
 
     @abstractmethod
@@ -595,6 +616,7 @@ __all__ = [
     "GrpcWorkerClientPool",
     "GrpcWorkerServerTransport",
     "GrpcWorkerTransport",
+    "P2PConfig",
     "PeerTarget",
     "TransportError",
     "WorkerClient",

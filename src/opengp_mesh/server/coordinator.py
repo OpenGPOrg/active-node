@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent import futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 from pathlib import Path
 import queue
@@ -19,6 +19,7 @@ from ..common.config import (
     ASSIGN_TIMEOUT_SEC,
     DEFAULT_FAILOVER_WAIT_SEC,
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
+    DEFAULT_SERVER_P2P_PORT,
     DEFAULT_SERVER_PORT,
     DEFAULT_TRANSPORT,
     DEFAULT_WORKER_STALE_TIMEOUT_SEC,
@@ -49,6 +50,7 @@ from ..common.passive_store import PassiveStorageConfig
 from ..common.transport import (
     GrpcTlsConfig,
     GrpcWorkerClientPool,
+    P2PConfig,
     TransportError,
     WorkerClient,
     WorkerClientPool,
@@ -136,6 +138,19 @@ class _CoordinatorServicer(pb2_grpc.CoordinatorServiceServicer):
             return pb2.RegisterWorkerResponse(
                 ok=False,
                 error="worker_id and endpoint (or peer_id) are required",
+                transport_mode=self._owner.transport,
+            )
+        if self._owner.transport == "p2p" and not request.peer_id:
+            return pb2.RegisterWorkerResponse(
+                ok=False,
+                error="CentralServer requires worker peer_id when transport='p2p'",
+                transport_mode="p2p",
+            )
+        if self._owner.transport == "grpc" and not request.endpoint:
+            return pb2.RegisterWorkerResponse(
+                ok=False,
+                error="CentralServer requires worker endpoint when transport='grpc'",
+                transport_mode="grpc",
             )
         hw = HardwareInfo.from_proto(request.hardware)
         peer_addrs = list(request.peer_addrs)
@@ -210,6 +225,7 @@ class CentralServer:
         failover_wait_sec: float = DEFAULT_FAILOVER_WAIT_SEC,
         transport: str = DEFAULT_TRANSPORT,
         tls_config: Optional[GrpcTlsConfig] = None,
+        p2p_config: Optional[P2PConfig] = None,
         worker_transport: Optional[WorkerClientPool] = None,
     ) -> None:
         self.host = host
@@ -223,8 +239,7 @@ class CentralServer:
             raise ValueError(
                 f"Unsupported transport '{transport}'; expected one of {VALID_TRANSPORTS}"
             )
-        if self.transport == "p2p" and worker_transport is None:
-            raise NotImplementedError("P2PWorkerTransport is implemented in Phase 4")
+        self.p2p_config = p2p_config
 
         self.tls_config = tls_config
         if self.tls_config is not None and self.tls_config.is_active():
@@ -273,7 +288,26 @@ class CentralServer:
         self._is_running = False
 
         self._batch_lock = threading.Lock()
-        self._worker_transport: WorkerClientPool = worker_transport or GrpcWorkerClientPool()
+        if worker_transport is not None:
+            self._worker_transport: WorkerClientPool = worker_transport
+        elif self.transport == "p2p":
+            from ..common.p2p_transport import P2PWorkerClientPool
+
+            if p2p_config is not None:
+                cfg = replace(p2p_config, enable_relay_hop=True)
+            else:
+                adv_host = (
+                    "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+                )
+                cfg = P2PConfig(
+                    listen_host=self.host,
+                    listen_port=0 if self.port == 0 else DEFAULT_SERVER_P2P_PORT,
+                    advertise_host=adv_host,
+                    enable_relay_hop=True,
+                )
+            self._worker_transport = P2PWorkerClientPool(cfg)
+        else:
+            self._worker_transport = GrpcWorkerClientPool()
 
         self.session_id: str = ""
         self.model_info: Optional[ModelInfo] = None
@@ -556,6 +590,8 @@ class CentralServer:
                     return
                 try:
                     same_target = rec.endpoint == stage.endpoint and rec.peer_id == stage.peer_id
+                    if same_target and self.transport == "p2p" and stage.peer_addrs:
+                        same_target = set(rec.peer_addrs) == set(stage.peer_addrs)
                     if same_target:
                         if rec.active_session_id != self.session_id:
                             self._rehydrate_stage_locked(stage)
@@ -604,7 +640,15 @@ class CentralServer:
         records = {s.worker_id: self.registry.get_worker(s.worker_id) for s in stages}
         if any(
             (rec := records.get(s.worker_id)) is not None
-            and (rec.endpoint != s.endpoint or rec.peer_id != s.peer_id)
+            and (
+                rec.endpoint != s.endpoint
+                or rec.peer_id != s.peer_id
+                or (
+                    self.transport == "p2p"
+                    and s.peer_addrs
+                    and not (set(s.peer_addrs) & set(rec.peer_addrs))
+                )
+            )
             for s in stages
         ):
             workers = self.registry.list_live_workers(model_id=self.model_id)

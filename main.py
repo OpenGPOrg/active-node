@@ -22,14 +22,18 @@ from opengp_mesh.common.config import (
     DEFAULT_FAILOVER_WAIT_SEC,
     DEFAULT_RS_K,
     DEFAULT_RS_M,
+    DEFAULT_SERVER_P2P_PORT,
     DEFAULT_SERVER_PORT,
+    DEFAULT_TRANSPORT,
+    DEFAULT_WORKER_P2P_PORT,
     DEFAULT_WORKER_PORT,
     GRPC_CHANNEL_OPTIONS,
     INSPECT_TIMEOUT_SEC,
+    VALID_TRANSPORTS,
 )
 from opengp_mesh.common.models import PromptResult, SamplingParams, StageTelemetry
 from opengp_mesh.common.passive_store import PassiveStorageConfig
-from opengp_mesh.common.transport import GrpcTlsConfig, create_coordinator_channel
+from opengp_mesh.common.transport import GrpcTlsConfig, P2PConfig, create_coordinator_channel
 from opengp_mesh.proto import active_mesh_pb2 as pb2
 from opengp_mesh.proto import active_mesh_pb2_grpc as pb2_grpc
 from opengp_mesh.server import CentralServer
@@ -135,11 +139,14 @@ def _print_cluster_status(status: pb2.ClusterStatusResponse) -> None:
         else "OFF"
     )
     print(
-        f"Cluster Status: gateway_mode={status.gateway_mode} | model_id={status.model_id} "
+        f"Cluster Status: gateway_mode={status.gateway_mode} | transport={status.transport_mode or 'grpc'} "
+        f"| model_id={status.model_id} "
         f"| pipeline_ready={status.pipeline_ready} | session={status.session_id or '<none>'} "
         f"| effective_ctx={status.effective_ctx_size} | passive={passive_str} "
         f"| failover={status.failover_policy or 'off'} (wait={status.failover_wait_sec:.1f}s)"
     )
+    if status.p2p_relay_addrs:
+        print(f"Coordinator P2P Relays: {list(status.p2p_relay_addrs)}")
     active_ids = {st.worker_id for st in status.stages}
     standby_count = sum(1 for w in status.workers if w.worker_id not in active_ids) if status.stages else 0
     print(f"Live Workers ({len(status.workers)}, standby={standby_count}):")
@@ -224,6 +231,52 @@ def _server_tls_from_args(args: argparse.Namespace) -> Optional[GrpcTlsConfig]:
     )
 
 
+def _parse_csv_flags(values: Optional[List[str]]) -> List[str]:
+    out: List[str] = []
+    for raw in values or []:
+        for part in str(raw).split(","):
+            ep = part.strip()
+            if ep:
+                out.append(ep)
+    return out
+
+
+def _server_p2p_from_args(args: argparse.Namespace) -> Optional[P2PConfig]:
+    if getattr(args, "transport", DEFAULT_TRANSPORT) != "p2p":
+        return None
+    listen_host = getattr(args, "p2p_host", None) or args.host
+    adv_host = getattr(args, "p2p_advertise_host", None)
+    if not adv_host and listen_host in ("0.0.0.0", "::", ""):
+        adv_host = "127.0.0.1"
+    return P2PConfig(
+        listen_host=listen_host,
+        listen_port=int(getattr(args, "p2p_port", DEFAULT_SERVER_P2P_PORT)),
+        advertise_host=adv_host,
+        key_path=getattr(args, "p2p_key", None),
+        psk=getattr(args, "p2p_psk", None),
+        enable_relay_hop=True,
+    )
+
+
+def _worker_p2p_from_args(args: argparse.Namespace) -> Optional[P2PConfig]:
+    if getattr(args, "transport", DEFAULT_TRANSPORT) != "p2p":
+        return None
+    listen_host = getattr(args, "p2p_host", None) or args.host
+    adv_host = getattr(args, "p2p_advertise_host", None) or args.advertise_host
+    if not adv_host and listen_host in ("0.0.0.0", "::", ""):
+        adv_host = "127.0.0.1"
+    return P2PConfig(
+        listen_host=listen_host,
+        listen_port=int(getattr(args, "p2p_port", DEFAULT_WORKER_P2P_PORT)),
+        advertise_host=adv_host,
+        key_path=getattr(args, "p2p_key", None),
+        relay_addrs=_parse_csv_flags(getattr(args, "p2p_relay", None)),
+        psk=getattr(args, "p2p_psk", None),
+        enable_relay_hop=False,
+        disable_direct_listen=bool(getattr(args, "p2p_no_direct", False)),
+    )
+
+
 def _install_sigterm_handler() -> None:
     def _handle_sig(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -250,7 +303,9 @@ def _run_worker(args: argparse.Namespace) -> int:
         gpu_device_id=args.gpu_id,
         n_threads=args.threads,
         vram_utilization=args.vram_util,
+        transport=args.transport,
         tls_config=_client_tls_from_args(args),
+        p2p_config=_worker_p2p_from_args(args),
     )
     wait_for_reg = args.register_timeout > 0.0
     reg_timeout = args.register_timeout if wait_for_reg else 15.0
@@ -260,8 +315,9 @@ def _run_worker(args: argparse.Namespace) -> int:
         wait_for_registration=wait_for_reg,
     )
     print(
-        f"Worker [{worker.worker_id}] listening at {worker.advertise_endpoint} "
-        f"| hardware={worker.hardware.device_name} | models={worker.catalog.available_models()}"
+        f"Worker [{worker.worker_id}] listening ({worker.transport}) at {worker.advertise_endpoint} "
+        f"| peer_id={worker.peer_id or '<none>'} | hardware={worker.hardware.device_name} "
+        f"| models={worker.catalog.available_models()}"
     )
 
     _install_sigterm_handler()
@@ -348,15 +404,19 @@ def _run_server(args: argparse.Namespace) -> int:
         passive_config=passive_cfg,
         failover_policy=args.failover_policy,
         failover_wait_sec=float(args.failover_wait_sec),
+        transport=args.transport,
         tls_config=server_tls,
+        p2p_config=_server_p2p_from_args(args),
     )
     server.start()
     print(
         f"CentralServer listening at {server.host}:{server.port} "
-        f"| gateway_mode={server.gateway_mode} | tls={'ON' if server_tls else 'OFF'} "
-        f"| model_id={server.model_id} "
+        f"| gateway_mode={server.gateway_mode} | transport={server.transport} "
+        f"| tls={'ON' if server_tls else 'OFF'} | model_id={server.model_id} "
         f"| passive={'ON' if passive_cfg.enabled else 'OFF'} | failover={server.failover_policy}"
     )
+    if server.p2p_relay_addrs:
+        print(f"Coordinator P2P Bootstrap/Relay: {server.p2p_relay_addrs}")
     print(f"Waiting for at least {args.min_workers} active worker(s)...")
 
     _install_sigterm_handler()
@@ -565,6 +625,37 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Seconds to block waiting for server at startup (0 = retry in background & auto-re-register)",
     )
+    wp.add_argument(
+        "--transport",
+        choices=list(VALID_TRANSPORTS),
+        default=DEFAULT_TRANSPORT,
+        help="ActiveWorkerService transport: 'grpc' (default) or 'p2p' (py-libp2p TLS 1.3 + NAT relay)",
+    )
+    wp.add_argument("--p2p-host", default=None, help="Bind IP/host for py-libp2p listener (defaults to --host)")
+    wp.add_argument(
+        "--p2p-port",
+        type=int,
+        default=DEFAULT_WORKER_P2P_PORT,
+        help="TCP port for py-libp2p listener (0 = OS-assigned ephemeral)",
+    )
+    wp.add_argument(
+        "--p2p-advertise-host",
+        default=None,
+        help="Reachable IP/hostname advertised in P2P listen multiaddrs",
+    )
+    wp.add_argument("--p2p-key", default=None, help="Path to persist 32-byte Ed25519 peer identity key")
+    wp.add_argument(
+        "--p2p-relay",
+        action="append",
+        default=None,
+        help="Explicit Circuit Relay v2 multiaddr (repeatable or comma-separated; defaults to CentralServer relay)",
+    )
+    wp.add_argument("--p2p-psk", default=None, help="Optional libp2p private swarm PSK")
+    wp.add_argument(
+        "--p2p-no-direct",
+        action="store_true",
+        help="Disable direct P2P TCP listening and operate purely via Circuit Relay v2",
+    )
     _add_client_tls_args(wp)
 
     # server subcommand
@@ -643,6 +734,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="CA certificate PEM path for client certificate verification (enables mTLS)",
     )
+    sp.add_argument(
+        "--transport",
+        choices=list(VALID_TRANSPORTS),
+        default=DEFAULT_TRANSPORT,
+        help="ActiveWorkerService transport: 'grpc' (default) or 'p2p' (py-libp2p TLS 1.3 + NAT relay)",
+    )
+    sp.add_argument("--p2p-host", default=None, help="Bind IP/host for Coordinator py-libp2p Bootstrap/Relay")
+    sp.add_argument(
+        "--p2p-port",
+        type=int,
+        default=DEFAULT_SERVER_P2P_PORT,
+        help="TCP port for Coordinator py-libp2p Bootstrap/Relay (default: 4001)",
+    )
+    sp.add_argument(
+        "--p2p-advertise-host",
+        default=None,
+        help="Reachable IP/hostname advertised in Coordinator P2P relay multiaddrs",
+    )
+    sp.add_argument("--p2p-key", default=None, help="Path to persist Coordinator 32-byte Ed25519 identity key")
+    sp.add_argument("--p2p-psk", default=None, help="Optional libp2p private swarm PSK")
     _add_sampling_args(sp)
 
     # submit subcommand

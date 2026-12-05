@@ -198,10 +198,14 @@ def test_proto_rpc_frame_and_peer_fields_and_backoff_config() -> None:
     assert status.transport_mode == "p2p"
     assert list(status.p2p_relay_addrs) == ["/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWRelay"]
 
-    with pytest.raises(NotImplementedError):
-        CentralServer(gateway_mode="worker", model_id="m.gguf", transport="p2p")
-    with pytest.raises(NotImplementedError):
-        ActiveWorkerServer(worker_id="w0", transport="p2p")
+    with pytest.raises(ValueError):
+        CentralServer(gateway_mode="worker", model_id="m.gguf", transport="bogus")
+    with pytest.raises(ValueError):
+        ActiveWorkerServer(worker_id="w0", transport="bogus")
+    p2p_srv = CentralServer(gateway_mode="worker", model_id="m.gguf", transport="p2p")
+    p2p_wrk = ActiveWorkerServer(worker_id="w0", port=0, transport="p2p")
+    assert p2p_srv.transport == "p2p"
+    assert p2p_wrk.transport == "p2p"
 
 
 class _StubWorkerHandler:
