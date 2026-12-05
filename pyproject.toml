@@ -5,9 +5,10 @@ description = "Distributed OpenGP active compute mesh and BOINC-style batch infe
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "grpcio>=1.85.4",
-    "grpcio-tools>=1.85.4",
-    "protobuf>=7.36.2",
+    "grpcio>=1.68.0",
+    "grpcio-tools>=1.68.0",
+    "libp2p>=0.8.0",
+    "protobuf>=5.26.1,<7.0.0",
     "zfec>=1.6.0.0",
 ]
 
