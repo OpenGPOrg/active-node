@@ -45,10 +45,10 @@ def _boot_passive_cluster(tmp_path: Path, count: int = 6) -> Tuple[List[Any], Li
         )
         p.start(seed_endpoints=[seed_ep] if idx > 0 else None)
         if idx == 0:
-            seed_ep = f"127.0.0.1:{p.port}"
+            seed_ep = p.primary_addr
         peers.append(p)
     time.sleep(0.35)
-    return peers, [f"127.0.0.1:{p.port}" for p in peers]
+    return peers, [p.primary_addr for p in peers]
 
 
 def _stop_passive_cluster(peers: List[Any]) -> None:
@@ -674,15 +674,22 @@ def test_live_chaos_worker_gateway_mode_failover(tmp_path: Path) -> None:
         chaos_fired = [False]
         streamed_pieces: List[str] = []
 
+        orig_forward = workers[0]._forward_downstream_with_reconnect
+
+        def deterministic_forward(stub: Any, msg: Any) -> Tuple[Any, float]:
+            if int(msg.step_id) == 4 and not chaos_fired[0]:
+                chaos_fired[0] = True
+                _wait_until_passive_has_chunks(peers, min_chunks=6, timeout_sec=5.0)
+                workers[1].stop()
+            return orig_forward(stub, msg)
+
+        workers[0]._forward_downstream_with_reconnect = deterministic_forward  # type: ignore[method-assign]
+
         def on_token(_p_idx: int, tid: int, piece: str) -> None:
             if piece:
                 streamed_pieces.append(piece)
             if tid >= 0:
                 tokens_seen[0] += 1
-            if tokens_seen[0] == 4 and not chaos_fired[0]:
-                chaos_fired[0] = True
-                _wait_until_passive_has_chunks(peers, min_chunks=6, timeout_sec=3.0)
-                workers[1].stop()
 
         res = srv.run_batch([prompt], max_tokens=max_tokens, sampling=greedy, on_token=on_token)[0]
         assert chaos_fired[0] is True
